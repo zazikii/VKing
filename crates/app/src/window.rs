@@ -949,7 +949,30 @@ pub fn build_main_window(app: &Application, uri: String, startup_at: Instant) ->
         });
     }
 
-    // Header shortcuts button
+    // Open Create VM wizard helper (used by + New VM, empty state CTA, and Ctrl+N)
+    let open_wizard: Rc<dyn Fn()> = {
+        let win_weak = window.downgrade();
+        let st = Rc::clone(&state);
+        let err_cb = Rc::clone(&show_error);
+        let sw = Rc::clone(&switch_tab);
+        Rc::new(move || {
+            let Some(win) = win_weak.upgrade() else {
+                return;
+            };
+            let Some(backend) = st.borrow().backend.clone() else {
+                err_cb("Not connected to libvirt yet.".into());
+                return;
+            };
+            let st_sel = Rc::clone(&st);
+            let sw_sel = Rc::clone(&sw);
+            crate::create_wizard::open_create_vm_wizard(&win, backend, move |new_uuid| {
+                st_sel.borrow_mut().selected_uuid = Some(new_uuid);
+                sw_sel("screen");
+            });
+        })
+    };
+
+    // Header shortcuts & wizard buttons
     {
         let win_weak = window.downgrade();
         shortcuts_btn.connect_clicked(move |_| {
@@ -959,16 +982,12 @@ pub fn build_main_window(app: &Application, uri: String, startup_at: Instant) ->
         });
     }
     {
-        let err_cb = Rc::clone(&show_error);
-        new_vm_btn.connect_clicked(move |_| {
-            err_cb("Create VM wizard arrives in Milestone 5.".into());
-        });
+        let open = Rc::clone(&open_wizard);
+        new_vm_btn.connect_clicked(move |_| open());
     }
     {
-        let err_cb = Rc::clone(&show_error);
-        empty_cta.connect_clicked(move |_| {
-            err_cb("Create VM wizard arrives in Milestone 5.".into());
-        });
+        let open = Rc::clone(&open_wizard);
+        empty_cta.connect_clicked(move |_| open());
     }
     {
         let err_cb = Rc::clone(&show_error);
@@ -984,9 +1003,14 @@ pub fn build_main_window(app: &Application, uri: String, startup_at: Instant) ->
         let win_weak = window.downgrade();
         let sw = Rc::clone(&switch_tab);
         let toggle_fs = Rc::clone(&toggle_fullscreen);
+        let open_wiz = Rc::clone(&open_wizard);
         key_ctrl.connect_key_pressed(move |_, key, _, mods| {
             let ctrl = mods.contains(gdk::ModifierType::CONTROL_MASK);
             let alt = mods.contains(gdk::ModifierType::ALT_MASK);
+            if ctrl && (key == gdk::Key::n || key == gdk::Key::N) {
+                open_wiz();
+                return glib::Propagation::Stop;
+            }
             if ctrl && (key == gdk::Key::f || key == gdk::Key::F) {
                 if let Some(s) = search_weak.upgrade() {
                     let _ = s.grab_focus();

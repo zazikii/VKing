@@ -1,0 +1,398 @@
+//! Domain XML generator for newly created Linux and Windows 11 VMs.
+//!
+//! Checks every default against `HostCapabilities`, downgrading unsupported features
+//! cleanly and embedding human-readable `<fallback-note>` entries in `<metadata>` so
+//! the VM details panel explains every deviation from the ideal defaults.
+
+use std::path::Path;
+
+use crate::libvirt::parse::xml_escape;
+use crate::model::{CreateVmSpec, GuestOs, HostCapabilities};
+
+/// Generated domain XML plus any fallback notes when a host lacked an ideal default.
+#[derive(Debug, Clone)]
+pub struct GeneratedVmXml {
+    pub xml: String,
+    pub fallback_notes: Vec<String>,
+}
+
+/// Build optimal libvirt domain XML for a new VM, checking all defaults against `caps`.
+pub fn build_new_vm_xml(
+    spec: &CreateVmSpec,
+    disk_path: &Path,
+    caps: &HostCapabilities,
+) -> GeneratedVmXml {
+    let mut notes: Vec<String> = Vec::new();
+    let vcpus = spec.vcpus.max(1);
+    let net_queues = vcpus.clamp(1, 8);
+    let mem_mib = spec.memory_mib.max(512);
+    let domain_type = if caps.kvm_available { "kvm" } else { "qemu" };
+    if !caps.kvm_available {
+        notes.push("KVM (/dev/kvm) unavailable: fell back to software TCG emulation.".into());
+    }
+
+    // UEFI & Secure Boot (Windows 11)
+    let os_xml = match (spec.os, caps.uefi_available, caps.secure_boot_available) {
+        (GuestOs::Windows11, true, true) => "  <os firmware='efi'>\n\
+               <type arch='x86_64' machine='q35'>hvm</type>\n\
+               <firmware>\n\
+                 <feature enabled='yes' name='enrolled-keys'/>\n\
+                 <feature enabled='yes' name='secure-boot'/>\n\
+               </firmware>\n\
+             </os>\n"
+            .to_string(),
+        (GuestOs::Windows11, true, false) => {
+            notes.push(
+                "Secure Boot firmware not advertised by libvirt: fell back to standard UEFI."
+                    .into(),
+            );
+            "  <os firmware='efi'>\n\
+               <type arch='x86_64' machine='q35'>hvm</type>\n\
+             </os>\n"
+                .to_string()
+        }
+        (_, true, _) => "  <os firmware='efi'>\n\
+               <type arch='x86_64' machine='q35'>hvm</type>\n\
+             </os>\n"
+            .to_string(),
+        (_, false, _) => {
+            notes.push("UEFI firmware (OVMF) not detected: fell back to legacy SeaBIOS.".into());
+            "  <os>\n\
+               <type arch='x86_64' machine='q35'>hvm</type>\n\
+             </os>\n"
+                .to_string()
+        }
+    };
+
+    // Disk I/O backend (`io_uring` preferred, fall back to `native`)
+    let io_mode = if caps.io_uring_supported {
+        "io_uring"
+    } else {
+        notes.push(
+            "Host io_uring disabled or unsupported: disk I/O fell back to io='native'.".into(),
+        );
+        "native"
+    };
+
+    // Graphics & Video (D-Bus P2P + GL + VirtIO 3D/blob for Linux; 2D for Windows 11)
+    let use_gl_3d = spec.os == GuestOs::Linux
+        && caps.dbus_graphics
+        && caps.virtio_gpu_3d
+        && caps.virtio_gpu_blob;
+    let use_venus = use_gl_3d && spec.enable_venus_experimental;
+
+    if spec.os == GuestOs::Linux && !use_gl_3d {
+        notes.push(
+            "VirtIO-GPU 3D/blob or D-Bus GL unavailable on host: fell back to 2D display.".into(),
+        );
+    }
+    if spec.os == GuestOs::Windows11 {
+        notes.push(
+            "Windows 11 guest: 3D acceleration is disabled by default (no verified Windows virtio-gpu 3D driver)."
+                .into(),
+        );
+    }
+    if spec.enable_venus_experimental && !use_venus {
+        notes.push("Vulkan Venus (experimental) skipped because 3D/blob GL is not active.".into());
+    }
+
+    let rendernode_attr = match &spec.rendernode {
+        Some(node) if !node.is_empty() => format!(" rendernode='{}'", xml_escape(node)),
+        _ => String::new(),
+    };
+
+    let (graphics_xml, audio_xml) = if caps.dbus_graphics {
+        let gl_xml = if use_gl_3d {
+            format!("      <gl enable='yes'{rendernode_attr}/>\n")
+        } else {
+            String::new()
+        };
+        (
+            format!("    <graphics type='dbus' p2p='yes'>\n{gl_xml}    </graphics>\n"),
+            "    <sound model='ich9'/>\n    <audio id='1' type='dbus'/>\n".to_string(),
+        )
+    } else {
+        notes.push("QEMU D-Bus display unavailable: fell back to local VNC.".into());
+        (
+            "    <graphics type='vnc' port='-1' autoport='yes' listen='127.0.0.1'/>\n".to_string(),
+            "    <sound model='ich9'/>\n".to_string(),
+        )
+    };
+
+    let video_xml = if use_gl_3d {
+        "    <video>\n\
+           <model type='virtio' heads='1' primary='yes' blob='on'>\n\
+             <acceleration accel3d='yes'/>\n\
+           </model>\n\
+           <alias name='video0'/>\n\
+         </video>\n"
+            .to_string()
+    } else {
+        "    <video>\n\
+           <model type='virtio' heads='1' primary='yes'/>\n\
+         </video>\n"
+            .to_string()
+    };
+
+    // Experimental Vulkan Venus via <qemu:override>
+    let (qemu_ns, qemu_override_xml) = if use_venus {
+        (
+            " xmlns:qemu='http://libvirt.org/schemas/domain/qemu/1.0'",
+            "  <qemu:override>\n\
+               <qemu:device alias='video0'>\n\
+                 <qemu:frontend>\n\
+                   <qemu:property name='venus' type='bool' value='true'/>\n\
+                   <qemu:property name='hostmem' type='unsigned' value='2147483648'/>\n\
+                 </qemu:frontend>\n\
+               </qemu:device>\n\
+             </qemu:override>\n",
+        )
+    } else {
+        ("", "")
+    };
+
+    // Windows 11 Hyper-V enlightenments, clock, TPM 2.0, and virtio-win ISO
+    let (features_xml, clock_xml, tpm_xml, virtio_win_xml) = if spec.os == GuestOs::Windows11 {
+        let features = "  <features>\n\
+               <acpi/>\n\
+               <apic/>\n\
+               <hyperv mode='custom'>\n\
+                 <relaxed state='on'/>\n\
+                 <vapic state='on'/>\n\
+                 <spinlocks state='on' retries='8191'/>\n\
+                 <vpindex state='on'/>\n\
+                 <synic state='on'/>\n\
+                 <stimer state='on'/>\n\
+                 <frequencies state='on'/>\n\
+                 <tlbflush state='on'/>\n\
+                 <ipi state='on'/>\n\
+               </hyperv>\n\
+               <smm state='on'/>\n\
+             </features>\n";
+        let clock = "  <clock offset='localtime'>\n\
+               <timer name='rtc' tickpolicy='catchup'/>\n\
+               <timer name='pit' tickpolicy='delay'/>\n\
+               <timer name='hpet' present='no'/>\n\
+               <timer name='hypervclock' present='yes'/>\n\
+             </clock>\n";
+        let tpm = if caps.swtpm_available {
+            "    <tpm model='tpm-crb'>\n\
+               <backend type='emulator' version='2.0'/>\n\
+             </tpm>\n"
+        } else {
+            notes.push(
+                "swtpm not installed: TPM 2.0 omitted (required by Windows 11 installer).".into(),
+            );
+            ""
+        };
+        let vwin = match &spec.virtio_win_iso {
+            Some(path) => format!(
+                "    <disk type='file' device='cdrom'>\n\
+                   <driver name='qemu' type='raw'/>\n\
+                   <source file='{}'/>\n\
+                   <target dev='sdb' bus='sata'/>\n\
+                   <readonly/>\n\
+                 </disk>\n",
+                xml_escape(&path.to_string_lossy())
+            ),
+            None => String::new(),
+        };
+        (features, clock, tpm, vwin)
+    } else {
+        (
+            "  <features>\n    <acpi/>\n    <apic/>\n  </features>\n",
+            "  <clock offset='utc'>\n\
+               <timer name='rtc' tickpolicy='catchup'/>\n\
+               <timer name='pit' tickpolicy='delay'/>\n\
+               <timer name='hpet' present='no'/>\n\
+             </clock>\n",
+            "",
+            String::new(),
+        )
+    };
+
+    // Embed fallback notes inside <metadata> so the VM details panel displays them cleanly.
+    let metadata_xml = if notes.is_empty() {
+        String::new()
+    } else {
+        let mut items = String::new();
+        for note in &notes {
+            items.push_str(&format!(
+                "      <vmui:fallback-note>{}</vmui:fallback-note>\n",
+                xml_escape(note)
+            ));
+        }
+        format!(
+            "  <metadata>\n\
+               <vmui:meta xmlns:vmui='https://zaziki.dev/xmlns/vmui/1'>\n\
+             {items}\
+               </vmui:meta>\n\
+             </metadata>\n"
+        )
+    };
+
+    let iso_escaped = xml_escape(&spec.iso_path.to_string_lossy());
+    let disk_escaped = xml_escape(&disk_path.to_string_lossy());
+    let name_escaped = xml_escape(&spec.name);
+
+    let xml = format!(
+        "<domain type='{domain_type}'{qemu_ns}>\n\
+           <name>{name_escaped}</name>\n\
+         {metadata_xml}\
+           <memory unit='MiB'>{mem_mib}</memory>\n\
+           <currentMemory unit='MiB'>{mem_mib}</currentMemory>\n\
+           <memoryBacking>\n\
+             <source type='memfd'/>\n\
+             <access mode='shared'/>\n\
+           </memoryBacking>\n\
+           <vcpu placement='static'>{vcpus}</vcpu>\n\
+           <iothreads>1</iothreads>\n\
+         {os_xml}\
+         {features_xml}\
+           <cpu mode='host-passthrough' check='none'/>\n\
+         {clock_xml}\
+           <devices>\n\
+             <disk type='file' device='disk'>\n\
+               <driver name='qemu' type='qcow2' cache='none' io='{io_mode}' discard='unmap' iothread='1'/>\n\
+               <source file='{disk_escaped}'/>\n\
+               <target dev='vda' bus='virtio'/>\n\
+               <boot order='2'/>\n\
+             </disk>\n\
+             <disk type='file' device='cdrom'>\n\
+               <driver name='qemu' type='raw'/>\n\
+               <source file='{iso_escaped}'/>\n\
+               <target dev='sda' bus='sata'/>\n\
+               <readonly/>\n\
+               <boot order='1'/>\n\
+             </disk>\n\
+         {virtio_win_xml}\
+             <interface type='network'>\n\
+               <source network='default'/>\n\
+               <model type='virtio'/>\n\
+               <driver name='vhost' queues='{net_queues}'/>\n\
+             </interface>\n\
+             <input type='tablet' bus='virtio'/>\n\
+             <input type='keyboard' bus='virtio'/>\n\
+             <channel type='qemu-vdagent'>\n\
+               <source>\n\
+                 <clipboard copypaste='yes'/>\n\
+                 <mouse mode='client'/>\n\
+               </source>\n\
+               <target type='virtio' name='com.redhat.spice.0'/>\n\
+             </channel>\n\
+         {graphics_xml}\
+         {video_xml}\
+         {audio_xml}\
+         {tpm_xml}\
+             <memballoon model='virtio'/>\n\
+             <rng model='virtio'><backend model='random'>/dev/urandom</backend></rng>\n\
+           </devices>\n\
+         {qemu_override_xml}\
+         </domain>\n"
+    );
+
+    GeneratedVmXml {
+        xml,
+        fallback_notes: notes,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::*;
+    use crate::model::GpuRenderNode;
+    use crate::xml_patch::validate_xml_syntax;
+
+    fn full_caps() -> HostCapabilities {
+        HostCapabilities {
+            kvm_available: true,
+            host_cpus: 16,
+            host_memory_mib: 65_536,
+            uefi_available: true,
+            secure_boot_available: true,
+            virtio_gpu_3d: true,
+            virtio_gpu_blob: true,
+            dbus_graphics: true,
+            io_uring_supported: true,
+            swtpm_available: true,
+            virtiofsd_available: true,
+            default_network_active: true,
+            render_nodes: vec![GpuRenderNode {
+                path: PathBuf::from("/dev/dri/renderD128"),
+                vendor_name: "AMD GPU".into(),
+                vendor_id: "0x1002".into(),
+            }],
+            storage_dir: PathBuf::from("/var/lib/libvirt/images"),
+            storage_is_btrfs: false,
+            storage_btrfs_cow_enabled: false,
+        }
+    }
+
+    #[test]
+    fn linux_vm_defaults_and_venus_override() {
+        let spec = CreateVmSpec {
+            name: "vmui-test-linux".into(),
+            os: GuestOs::Linux,
+            iso_path: PathBuf::from("/isos/cachyos.iso"),
+            virtio_win_iso: None,
+            vcpus: 12, // should cap network queues at 8
+            memory_mib: 4096,
+            disk_size_gib: 40,
+            storage_dir: PathBuf::from("/var/lib/libvirt/images"),
+            enable_venus_experimental: true,
+            rendernode: Some("/dev/dri/renderD128".into()),
+            start_immediately: true,
+        };
+        let out = build_new_vm_xml(
+            &spec,
+            Path::new("/var/lib/libvirt/images/vmui-test-linux.qcow2"),
+            &full_caps(),
+        );
+        validate_xml_syntax(&out.xml).expect("valid XML");
+        assert!(out.fallback_notes.is_empty());
+        assert!(out.xml.contains("io='io_uring'"));
+        assert!(out.xml.contains("iothread='1'"));
+        assert!(out.xml.contains("queues='8'"));
+        assert!(out.xml.contains("blob='on'"));
+        assert!(out.xml.contains("accel3d='yes'"));
+        assert!(out.xml.contains("<source type='memfd'/>"));
+        assert!(out.xml.contains("<qemu:override>"));
+        assert!(out.xml.contains("name='venus'"));
+        assert!(out.xml.contains("name='hostmem'"));
+    }
+
+    #[test]
+    fn windows11_defaults_hyperv_tpm_secure_boot_no_3d() {
+        let spec = CreateVmSpec {
+            name: "vmui-test-win11".into(),
+            os: GuestOs::Windows11,
+            iso_path: PathBuf::from("/isos/Win11.iso"),
+            virtio_win_iso: Some(PathBuf::from("/isos/virtio-win.iso")),
+            vcpus: 4,
+            memory_mib: 8192,
+            disk_size_gib: 64,
+            storage_dir: PathBuf::from("/var/lib/libvirt/images"),
+            enable_venus_experimental: false,
+            rendernode: None,
+            start_immediately: true,
+        };
+        let out = build_new_vm_xml(
+            &spec,
+            Path::new("/var/lib/libvirt/images/vmui-test-win11.qcow2"),
+            &full_caps(),
+        );
+        validate_xml_syntax(&out.xml).expect("valid XML");
+        assert!(out.xml.contains("<hyperv mode='custom'>"));
+        assert!(out.xml.contains("name='secure-boot'"));
+        assert!(out.xml.contains("<tpm model='tpm-crb'>"));
+        assert!(out.xml.contains("virtio-win.iso"));
+        assert!(!out.xml.contains("accel3d='yes'"));
+        assert!(
+            out.fallback_notes
+                .iter()
+                .any(|n| n.contains("3D acceleration is disabled"))
+        );
+    }
+}
