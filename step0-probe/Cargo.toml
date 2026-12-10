@@ -1,0 +1,16 @@
+[package]
+name = "vmui-step0-probe"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "Throwaway Step 0 probe: libvirt virDomainOpenGraphicsFD -> QEMU P2P D-Bus display -> GTK4 GdkDmabufTexture + GtkGraphicsOffload"
+
+[dependencies]
+async-channel = "2.5"
+gtk4 = { version = "0.11.5", features = ["v4_14"] }
+libc = "0.2"
+memmap2 = "0.9.5"
+qemu-display = "0.2.1"
+serde_bytes = "0.11"
+virt = { version = "0.5.0", features = ["qemu"] }
+zbus = { version = "5.19", features = ["p2p", "serde_bytes"] }
