@@ -1,0 +1,19 @@
+[package]
+name = "vmui-display"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "GTK4 VM display widget (QEMU P2P D-Bus DMABUF/SHM + VNC fallback)"
+
+[dependencies]
+async-channel.workspace = true
+cpal.workspace = true
+gtk4.workspace = true
+libc.workspace = true
+memmap2.workspace = true
+qemu-display.workspace = true
+serde_bytes.workspace = true
+tracing.workspace = true
+vmui-core.workspace = true
+zbus.workspace = true

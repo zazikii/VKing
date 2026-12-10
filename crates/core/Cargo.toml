@@ -1,0 +1,16 @@
+[package]
+name = "vmui-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Core VM management logic and libvirt backend for vmui (no GTK)"
+
+[dependencies]
+async-channel.workspace = true
+libc.workspace = true
+roxmltree.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+virt.workspace = true
+virt-sys.workspace = true

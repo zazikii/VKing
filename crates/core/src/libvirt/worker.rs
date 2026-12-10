@@ -1,0 +1,858 @@
+//! Dedicated libvirt worker thread implementing `Backend`.
+//!
+//! All libvirt FFI calls run exclusively on this worker thread — the GTK UI thread
+//! communicates solely over channels and never touches `virt` directly.
+
+use std::os::fd::{FromRawFd, RawFd};
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver as StdReceiver, RecvTimeoutError, Sender as StdSender};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use async_channel::{Receiver, Sender};
+use tracing::{debug, warn};
+use virt::connect::Connect;
+use virt::domain::Domain;
+use virt::storage_vol::StorageVol;
+use virt::sys;
+
+use crate::backend::{Backend, BackendEvent, DeleteOptions, GraphicsStream};
+use crate::error::{CoreError, CoreResult};
+use crate::libvirt::events::{LifecycleSubscription, RawLifecycleEvent, ensure_event_loop_running};
+use crate::libvirt::parse::{parse_domain_meta, parse_snapshot_xml, xml_escape};
+use crate::libvirt::stats::StatsTracker;
+use crate::model::{GraphicsKind, SnapshotInfo, UsbHostDevice, VmState, VmSummary};
+
+const STATS_INTERVAL: Duration = Duration::from_secs(1);
+
+enum WorkerCmd {
+    SetStatsVisible(bool),
+    LifecycleSignal(RawLifecycleEvent),
+    ListVms(StdSender<CoreResult<Vec<VmSummary>>>),
+    GetVmXml {
+        uuid: String,
+        inactive: bool,
+        reply: StdSender<CoreResult<String>>,
+    },
+    DefineVmXml {
+        xml: String,
+        validate: bool,
+        reply: StdSender<CoreResult<VmSummary>>,
+    },
+    StartVm {
+        uuid: String,
+        reply: StdSender<CoreResult<()>>,
+    },
+    ShutdownVm {
+        uuid: String,
+        reply: StdSender<CoreResult<()>>,
+    },
+    RebootVm {
+        uuid: String,
+        reply: StdSender<CoreResult<()>>,
+    },
+    PauseVm {
+        uuid: String,
+        reply: StdSender<CoreResult<()>>,
+    },
+    ResumeVm {
+        uuid: String,
+        reply: StdSender<CoreResult<()>>,
+    },
+    SaveVmState {
+        uuid: String,
+        reply: StdSender<CoreResult<()>>,
+    },
+    ForceOffVm {
+        uuid: String,
+        reply: StdSender<CoreResult<()>>,
+    },
+    DeleteVm {
+        uuid: String,
+        opts: DeleteOptions,
+        reply: StdSender<CoreResult<()>>,
+    },
+    OpenGraphics {
+        uuid: String,
+        reply: StdSender<CoreResult<GraphicsStream>>,
+    },
+    ListSnapshots {
+        uuid: String,
+        reply: StdSender<CoreResult<Vec<SnapshotInfo>>>,
+    },
+    CreateSnapshot {
+        uuid: String,
+        name: String,
+        description: String,
+        reply: StdSender<CoreResult<()>>,
+    },
+    RestoreSnapshot {
+        uuid: String,
+        snapshot_name: String,
+        reply: StdSender<CoreResult<()>>,
+    },
+    DeleteSnapshot {
+        uuid: String,
+        snapshot_name: String,
+        reply: StdSender<CoreResult<()>>,
+    },
+    ListHostUsb(StdSender<CoreResult<Vec<UsbHostDevice>>>),
+    ListNetworks(StdSender<CoreResult<Vec<String>>>),
+    CreateQcow2Volume {
+        pool_dir: PathBuf,
+        filename: String,
+        size_gib: u64,
+        reply: StdSender<CoreResult<PathBuf>>,
+    },
+    DomainCapabilitiesXml(StdSender<CoreResult<String>>),
+    Shutdown,
+}
+
+pub struct LibvirtBackend {
+    cmd_tx: StdSender<WorkerCmd>,
+    event_rx: Receiver<BackendEvent>,
+    worker: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl LibvirtBackend {
+    /// Connect to libvirt (e.g. `qemu:///system` or `test:///default`) on a dedicated worker thread.
+    pub fn connect(uri: impl Into<String>) -> CoreResult<Arc<Self>> {
+        let uri = uri.into();
+        ensure_event_loop_running();
+
+        let (cmd_tx, cmd_rx) = mpsc::channel::<WorkerCmd>();
+        let (event_tx, event_rx) = async_channel::unbounded::<BackendEvent>();
+        let (init_tx, init_rx) = mpsc::channel::<CoreResult<()>>();
+
+        let cmd_tx_for_events = cmd_tx.clone();
+        let worker = std::thread::Builder::new()
+            .name("vmui-libvirt-worker".into())
+            .spawn(move || {
+                worker_main(uri, cmd_rx, cmd_tx_for_events, event_tx, init_tx);
+            })?;
+
+        init_rx
+            .recv()
+            .map_err(|_| CoreError::WorkerDisconnected)??;
+
+        Ok(Arc::new(Self {
+            cmd_tx,
+            event_rx,
+            worker: Mutex::new(Some(worker)),
+        }))
+    }
+
+    fn call<T>(&self, build: impl FnOnce(StdSender<CoreResult<T>>) -> WorkerCmd) -> CoreResult<T> {
+        let (tx, rx) = mpsc::channel();
+        self.cmd_tx
+            .send(build(tx))
+            .map_err(|_| CoreError::WorkerDisconnected)?;
+        rx.recv().map_err(|_| CoreError::WorkerDisconnected)?
+    }
+}
+
+impl Drop for LibvirtBackend {
+    fn drop(&mut self) {
+        let _ = self.cmd_tx.send(WorkerCmd::Shutdown);
+        if let Ok(mut guard) = self.worker.lock()
+            && let Some(handle) = guard.take()
+        {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Backend for LibvirtBackend {
+    fn events(&self) -> Receiver<BackendEvent> {
+        self.event_rx.clone()
+    }
+
+    fn set_stats_visible(&self, visible: bool) {
+        let _ = self.cmd_tx.send(WorkerCmd::SetStatsVisible(visible));
+    }
+
+    fn list_vms(&self) -> CoreResult<Vec<VmSummary>> {
+        self.call(WorkerCmd::ListVms)
+    }
+
+    fn get_vm_xml(&self, uuid: &str, inactive: bool) -> CoreResult<String> {
+        let uuid = uuid.to_string();
+        self.call(|reply| WorkerCmd::GetVmXml {
+            uuid,
+            inactive,
+            reply,
+        })
+    }
+
+    fn define_vm_xml(&self, xml: &str, validate: bool) -> CoreResult<VmSummary> {
+        let xml = xml.to_string();
+        self.call(|reply| WorkerCmd::DefineVmXml {
+            xml,
+            validate,
+            reply,
+        })
+    }
+
+    fn start_vm(&self, uuid: &str) -> CoreResult<()> {
+        let uuid = uuid.to_string();
+        self.call(|reply| WorkerCmd::StartVm { uuid, reply })
+    }
+
+    fn shutdown_vm(&self, uuid: &str) -> CoreResult<()> {
+        let uuid = uuid.to_string();
+        self.call(|reply| WorkerCmd::ShutdownVm { uuid, reply })
+    }
+
+    fn reboot_vm(&self, uuid: &str) -> CoreResult<()> {
+        let uuid = uuid.to_string();
+        self.call(|reply| WorkerCmd::RebootVm { uuid, reply })
+    }
+
+    fn pause_vm(&self, uuid: &str) -> CoreResult<()> {
+        let uuid = uuid.to_string();
+        self.call(|reply| WorkerCmd::PauseVm { uuid, reply })
+    }
+
+    fn resume_vm(&self, uuid: &str) -> CoreResult<()> {
+        let uuid = uuid.to_string();
+        self.call(|reply| WorkerCmd::ResumeVm { uuid, reply })
+    }
+
+    fn save_vm_state(&self, uuid: &str) -> CoreResult<()> {
+        let uuid = uuid.to_string();
+        self.call(|reply| WorkerCmd::SaveVmState { uuid, reply })
+    }
+
+    fn force_off_vm(&self, uuid: &str) -> CoreResult<()> {
+        let uuid = uuid.to_string();
+        self.call(|reply| WorkerCmd::ForceOffVm { uuid, reply })
+    }
+
+    fn delete_vm(&self, uuid: &str, opts: DeleteOptions) -> CoreResult<()> {
+        let uuid = uuid.to_string();
+        self.call(|reply| WorkerCmd::DeleteVm { uuid, opts, reply })
+    }
+
+    fn open_graphics(&self, uuid: &str) -> CoreResult<GraphicsStream> {
+        let uuid = uuid.to_string();
+        self.call(|reply| WorkerCmd::OpenGraphics { uuid, reply })
+    }
+
+    fn list_snapshots(&self, uuid: &str) -> CoreResult<Vec<SnapshotInfo>> {
+        let uuid = uuid.to_string();
+        self.call(|reply| WorkerCmd::ListSnapshots { uuid, reply })
+    }
+
+    fn create_snapshot(&self, uuid: &str, name: &str, description: &str) -> CoreResult<()> {
+        let uuid = uuid.to_string();
+        let name = name.to_string();
+        let description = description.to_string();
+        self.call(|reply| WorkerCmd::CreateSnapshot {
+            uuid,
+            name,
+            description,
+            reply,
+        })
+    }
+
+    fn restore_snapshot(&self, uuid: &str, snapshot_name: &str) -> CoreResult<()> {
+        let uuid = uuid.to_string();
+        let snapshot_name = snapshot_name.to_string();
+        self.call(|reply| WorkerCmd::RestoreSnapshot {
+            uuid,
+            snapshot_name,
+            reply,
+        })
+    }
+
+    fn delete_snapshot(&self, uuid: &str, snapshot_name: &str) -> CoreResult<()> {
+        let uuid = uuid.to_string();
+        let snapshot_name = snapshot_name.to_string();
+        self.call(|reply| WorkerCmd::DeleteSnapshot {
+            uuid,
+            snapshot_name,
+            reply,
+        })
+    }
+
+    fn list_host_usb_devices(&self) -> CoreResult<Vec<UsbHostDevice>> {
+        self.call(WorkerCmd::ListHostUsb)
+    }
+
+    fn list_networks(&self) -> CoreResult<Vec<String>> {
+        self.call(WorkerCmd::ListNetworks)
+    }
+
+    fn create_qcow2_volume(
+        &self,
+        pool_dir: &Path,
+        filename: &str,
+        size_gib: u64,
+    ) -> CoreResult<PathBuf> {
+        let pool_dir = pool_dir.to_path_buf();
+        let filename = filename.to_string();
+        self.call(|reply| WorkerCmd::CreateQcow2Volume {
+            pool_dir,
+            filename,
+            size_gib,
+            reply,
+        })
+    }
+
+    fn domain_capabilities_xml(&self) -> CoreResult<String> {
+        self.call(WorkerCmd::DomainCapabilitiesXml)
+    }
+}
+
+fn worker_main(
+    uri: String,
+    cmd_rx: StdReceiver<WorkerCmd>,
+    cmd_tx_self: StdSender<WorkerCmd>,
+    event_tx: Sender<BackendEvent>,
+    init_tx: StdSender<CoreResult<()>>,
+) {
+    let conn = match Connect::open(Some(&uri)) {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = init_tx.send(Err(CoreError::Libvirt(e)));
+            return;
+        }
+    };
+
+    // Register lifecycle events on the dedicated libvirt event loop thread.
+    let event_tx_cb = event_tx.clone();
+    let _subscription = match LifecycleSubscription::register(&conn, move |ev| {
+        let _ = event_tx_cb.try_send(BackendEvent::DomainLifecycle {
+            uuid: ev.uuid.clone(),
+            name: ev.name.clone(),
+            state: ev.state,
+        });
+        let _ = cmd_tx_self.send(WorkerCmd::LifecycleSignal(ev));
+    }) {
+        Ok(sub) => Some(sub),
+        Err(err) => {
+            warn!(
+                "lifecycle event subscription unavailable ({err}); updates will still occur on user actions"
+            );
+            None
+        }
+    };
+
+    let _ = init_tx.send(Ok(()));
+
+    // Emit initial domain list immediately.
+    if let Ok(list) = collect_vm_summaries(&conn) {
+        let _ = event_tx.try_send(BackendEvent::DomainListUpdated(list));
+    }
+
+    let mut stats_visible = false;
+    let mut stats_tracker = StatsTracker::default();
+    let mut next_stats_at = Instant::now() + STATS_INTERVAL;
+
+    loop {
+        let cmd = if stats_visible {
+            let wait = next_stats_at.saturating_duration_since(Instant::now());
+            match cmd_rx.recv_timeout(wait) {
+                Ok(cmd) => Some(cmd),
+                Err(RecvTimeoutError::Timeout) => None,
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+        } else {
+            // Window hidden: block completely until a command or lifecycle event arrives (~0% CPU).
+            match cmd_rx.recv() {
+                Ok(cmd) => Some(cmd),
+                Err(_) => break,
+            }
+        };
+
+        if let Some(cmd) = cmd {
+            match cmd {
+                WorkerCmd::Shutdown => break,
+                WorkerCmd::SetStatsVisible(visible) => {
+                    if stats_visible != visible {
+                        debug!("libvirt bulk stats visible={visible}");
+                        stats_visible = visible;
+                        if visible {
+                            // Sample right away when returning to view, then every 1s.
+                            if let Ok(stats) = stats_tracker.sample_all(&conn) {
+                                let _ = event_tx.try_send(BackendEvent::StatsUpdated(stats));
+                            }
+                            next_stats_at = Instant::now() + STATS_INTERVAL;
+                        }
+                    }
+                }
+                WorkerCmd::LifecycleSignal(_ev) => {
+                    // Coalesce any burst of lifecycle signals already queued.
+                    while let Ok(next) = cmd_rx.try_recv() {
+                        if !matches!(next, WorkerCmd::LifecycleSignal(_)) {
+                            handle_command(&conn, next, &event_tx);
+                        }
+                    }
+                    match collect_vm_summaries(&conn) {
+                        Ok(list) => {
+                            let _ = event_tx.try_send(BackendEvent::DomainListUpdated(list));
+                        }
+                        Err(e) => {
+                            let _ = event_tx.try_send(BackendEvent::BackendError(e.to_string()));
+                        }
+                    }
+                }
+                other => handle_command(&conn, other, &event_tx),
+            }
+        }
+
+        if stats_visible && Instant::now() >= next_stats_at {
+            match stats_tracker.sample_all(&conn) {
+                Ok(stats) => {
+                    let _ = event_tx.try_send(BackendEvent::StatsUpdated(stats));
+                }
+                Err(err) => {
+                    warn!("bulk stats error: {err}");
+                }
+            }
+            next_stats_at = Instant::now() + STATS_INTERVAL;
+        }
+    }
+
+    // `_subscription` drops before `conn` so `virConnectDomainEventDeregisterAny` runs cleanly.
+    drop(_subscription);
+    drop(conn);
+}
+
+fn handle_command(conn: &Connect, cmd: WorkerCmd, event_tx: &Sender<BackendEvent>) {
+    match cmd {
+        WorkerCmd::ListVms(reply) => {
+            let _ = reply.send(collect_vm_summaries(conn));
+        }
+        WorkerCmd::GetVmXml {
+            uuid,
+            inactive,
+            reply,
+        } => {
+            let res = lookup_domain(conn, &uuid).and_then(|dom| {
+                let flags = if inactive {
+                    sys::VIR_DOMAIN_XML_INACTIVE | sys::VIR_DOMAIN_XML_SECURE
+                } else {
+                    sys::VIR_DOMAIN_XML_SECURE
+                };
+                dom.xml_desc(flags).map_err(CoreError::from)
+            });
+            let _ = reply.send(res);
+        }
+        WorkerCmd::DefineVmXml {
+            xml,
+            validate,
+            reply,
+        } => {
+            let res = (|| {
+                let flags = if validate {
+                    sys::VIR_DOMAIN_DEFINE_VALIDATE
+                } else {
+                    0
+                };
+                let dom = conn.define_domain_xml_flags(&xml, flags)?;
+                summarize_domain(&dom)
+            })();
+            if res.is_ok()
+                && let Ok(list) = collect_vm_summaries(conn)
+            {
+                let _ = event_tx.try_send(BackendEvent::DomainListUpdated(list));
+            }
+            let _ = reply.send(res);
+        }
+        WorkerCmd::StartVm { uuid, reply } => {
+            let res = lookup_domain(conn, &uuid).and_then(|d| d.create().map_err(CoreError::from));
+            push_refresh_on_ok(conn, &res, event_tx);
+            let _ = reply.send(res);
+        }
+        WorkerCmd::ShutdownVm { uuid, reply } => {
+            let res =
+                lookup_domain(conn, &uuid).and_then(|d| d.shutdown().map_err(CoreError::from));
+            push_refresh_on_ok(conn, &res, event_tx);
+            let _ = reply.send(res);
+        }
+        WorkerCmd::RebootVm { uuid, reply } => {
+            let res = lookup_domain(conn, &uuid).and_then(|d| d.reboot(0).map_err(CoreError::from));
+            let _ = reply.send(res);
+        }
+        WorkerCmd::PauseVm { uuid, reply } => {
+            let res = lookup_domain(conn, &uuid).and_then(|d| d.suspend().map_err(CoreError::from));
+            push_refresh_on_ok(conn, &res, event_tx);
+            let _ = reply.send(res);
+        }
+        WorkerCmd::ResumeVm { uuid, reply } => {
+            let res = lookup_domain(conn, &uuid).and_then(|d| d.resume().map_err(CoreError::from));
+            push_refresh_on_ok(conn, &res, event_tx);
+            let _ = reply.send(res);
+        }
+        WorkerCmd::SaveVmState { uuid, reply } => {
+            let res =
+                lookup_domain(conn, &uuid).and_then(|d| d.managed_save(0).map_err(CoreError::from));
+            push_refresh_on_ok(conn, &res, event_tx);
+            let _ = reply.send(res);
+        }
+        WorkerCmd::ForceOffVm { uuid, reply } => {
+            let res = lookup_domain(conn, &uuid).and_then(|d| d.destroy().map_err(CoreError::from));
+            push_refresh_on_ok(conn, &res, event_tx);
+            let _ = reply.send(res);
+        }
+        WorkerCmd::DeleteVm { uuid, opts, reply } => {
+            let res = delete_domain_impl(conn, &uuid, &opts);
+            push_refresh_on_ok(conn, &res, event_tx);
+            let _ = reply.send(res);
+        }
+        WorkerCmd::OpenGraphics { uuid, reply } => {
+            let res = open_graphics_impl(conn, &uuid);
+            let _ = reply.send(res);
+        }
+        WorkerCmd::ListSnapshots { uuid, reply } => {
+            let res = list_snapshots_impl(conn, &uuid);
+            let _ = reply.send(res);
+        }
+        WorkerCmd::CreateSnapshot {
+            uuid,
+            name,
+            description,
+            reply,
+        } => {
+            let res = lookup_domain(conn, &uuid).and_then(|dom| {
+                let xml = format!(
+                    "<domainsnapshot><name>{}</name><description>{}</description></domainsnapshot>",
+                    xml_escape(&name),
+                    xml_escape(&description),
+                );
+                dom.create_snapshot_xml(&xml, 0)
+                    .map(|_| ())
+                    .map_err(CoreError::from)
+            });
+            let _ = reply.send(res);
+        }
+        WorkerCmd::RestoreSnapshot {
+            uuid,
+            snapshot_name,
+            reply,
+        } => {
+            let res = lookup_domain(conn, &uuid).and_then(|dom| {
+                let snap = Domain::lookup_snapshot_by_name(&dom, &snapshot_name, 0)?;
+                snap.revert(0).map_err(CoreError::from)
+            });
+            push_refresh_on_ok(conn, &res, event_tx);
+            let _ = reply.send(res);
+        }
+        WorkerCmd::DeleteSnapshot {
+            uuid,
+            snapshot_name,
+            reply,
+        } => {
+            let res = lookup_domain(conn, &uuid).and_then(|dom| {
+                let snap = Domain::lookup_snapshot_by_name(&dom, &snapshot_name, 0)?;
+                snap.delete(0).map_err(CoreError::from)
+            });
+            let _ = reply.send(res);
+        }
+        WorkerCmd::ListHostUsb(reply) => {
+            let _ = reply.send(list_host_usb_impl(conn));
+        }
+        WorkerCmd::ListNetworks(reply) => {
+            let res = conn
+                .list_all_networks(0)
+                .map(|nets| nets.into_iter().filter_map(|n| n.name().ok()).collect())
+                .map_err(CoreError::from);
+            let _ = reply.send(res);
+        }
+        WorkerCmd::CreateQcow2Volume {
+            pool_dir,
+            filename,
+            size_gib,
+            reply,
+        } => {
+            let _ = reply.send(create_qcow2_volume_impl(
+                conn, &pool_dir, &filename, size_gib,
+            ));
+        }
+        WorkerCmd::DomainCapabilitiesXml(reply) => {
+            let res = conn
+                .domain_capabilities(None, Some("x86_64"), Some("q35"), Some("kvm"), 0)
+                .or_else(|_| conn.domain_capabilities(None, None, None, None, 0))
+                .map_err(CoreError::from);
+            let _ = reply.send(res);
+        }
+        WorkerCmd::SetStatsVisible(_) | WorkerCmd::LifecycleSignal(_) | WorkerCmd::Shutdown => {}
+    }
+}
+
+fn push_refresh_on_ok(conn: &Connect, res: &CoreResult<()>, event_tx: &Sender<BackendEvent>) {
+    if res.is_ok()
+        && let Ok(list) = collect_vm_summaries(conn)
+    {
+        let _ = event_tx.try_send(BackendEvent::DomainListUpdated(list));
+    }
+}
+
+fn lookup_domain(conn: &Connect, uuid: &str) -> CoreResult<Domain> {
+    conn.lookup_domain_by_uuid_string(uuid)
+        .map_err(|_| CoreError::VmNotFound(uuid.to_string()))
+}
+
+fn collect_vm_summaries(conn: &Connect) -> CoreResult<Vec<VmSummary>> {
+    let domains = conn.list_all_domains(0)?;
+    let mut out = Vec::with_capacity(domains.len());
+    for dom in domains {
+        if let Ok(summary) = summarize_domain(&dom) {
+            out.push(summary);
+        }
+    }
+    out.sort_by_key(|a| a.name.to_lowercase());
+    Ok(out)
+}
+
+fn summarize_domain(dom: &Domain) -> CoreResult<VmSummary> {
+    let uuid = dom.uuid_string()?;
+    let name = dom.name()?;
+    let info = dom.info()?;
+    let persistent = dom.is_persistent().unwrap_or(true);
+    let has_managed_save = dom.has_managed_save(0).unwrap_or(false);
+
+    let state = match info.state {
+        virt::enumutil::Enum::Known(virt::domain::DomainState::Running)
+        | virt::enumutil::Enum::Known(virt::domain::DomainState::Blocked) => VmState::Running,
+        virt::enumutil::Enum::Known(virt::domain::DomainState::Paused)
+        | virt::enumutil::Enum::Known(virt::domain::DomainState::PMSuspended) => VmState::Paused,
+        virt::enumutil::Enum::Known(virt::domain::DomainState::Shutdown) => VmState::ShuttingDown,
+        virt::enumutil::Enum::Known(virt::domain::DomainState::Shutoff) => {
+            if has_managed_save {
+                VmState::Saved
+            } else {
+                VmState::ShutOff
+            }
+        }
+        virt::enumutil::Enum::Known(virt::domain::DomainState::Crashed) => VmState::Crashed,
+        _ => VmState::Unknown,
+    };
+
+    let xml = dom.xml_desc(0).unwrap_or_default();
+    let meta = parse_domain_meta(&xml);
+
+    Ok(VmSummary {
+        uuid,
+        name,
+        state,
+        vcpus: info.nr_virt_cpu,
+        memory_mib: info.max_mem / 1024,
+        persistent,
+        has_managed_save,
+        is_windows_hint: meta.is_windows_hint,
+        has_3d_accel: meta.has_3d_accel,
+        graphics: meta.graphics,
+        disk_paths: meta.disk_paths,
+        fallback_notes: meta.fallback_notes,
+    })
+}
+
+fn delete_domain_impl(conn: &Connect, uuid: &str, opts: &DeleteOptions) -> CoreResult<()> {
+    let dom = lookup_domain(conn, uuid)?;
+    if dom.is_active().unwrap_or(false) {
+        dom.destroy()?;
+    }
+
+    let undefine_flags = sys::VIR_DOMAIN_UNDEFINE_MANAGED_SAVE
+        | sys::VIR_DOMAIN_UNDEFINE_SNAPSHOTS_METADATA
+        | sys::VIR_DOMAIN_UNDEFINE_NVRAM
+        | sys::VIR_DOMAIN_UNDEFINE_TPM;
+
+    if dom.is_persistent().unwrap_or(true) {
+        // Some drivers (like `test:///default`) reject flags such as NVRAM/TPM; fall back gracefully.
+        if dom.undefine_flags(undefine_flags).is_err() {
+            dom.undefine()?;
+        }
+    }
+
+    if opts.delete_disks {
+        for path in &opts.disk_paths {
+            if let Ok(vol) = conn.lookup_storage_vol_by_path(&path.to_string_lossy()) {
+                let _ = vol.delete(0);
+            } else if path.exists() {
+                std::fs::remove_file(path)?;
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn open_graphics_impl(conn: &Connect, uuid: &str) -> CoreResult<GraphicsStream> {
+    let dom = lookup_domain(conn, uuid)?;
+    if !dom.is_active().unwrap_or(false) {
+        return Err(CoreError::GraphicsUnavailable(
+            "VM is not running; start it first.".into(),
+        ));
+    }
+
+    let xml = dom.xml_desc(0)?;
+    let meta = parse_domain_meta(&xml);
+
+    // 1. Prefer QEMU D-Bus P2P via virDomainOpenGraphicsFD.
+    for g in &meta.graphics {
+        if let GraphicsKind::Dbus {
+            p2p: true,
+            graphics_index,
+            ..
+        } = g
+        {
+            let fd =
+                dom.open_graphics_fd(*graphics_index, sys::VIR_DOMAIN_OPEN_GRAPHICS_SKIPAUTH)?;
+            // SAFETY: `virDomainOpenGraphicsFD` transfers ownership of a valid Unix socket FD.
+            let stream = unsafe { UnixStream::from_raw_fd(fd as RawFd) };
+            return Ok(GraphicsStream::DbusP2p { stream });
+        }
+    }
+
+    // 2. Non-P2P D-Bus address if configured.
+    for g in &meta.graphics {
+        if let GraphicsKind::Dbus {
+            address: Some(addr),
+            ..
+        } = g
+        {
+            return Ok(GraphicsStream::DbusAddress {
+                address: addr.clone(),
+            });
+        }
+    }
+
+    // 3. VNC fallback: prefer virDomainOpenGraphicsFD, then TCP localhost port.
+    for g in &meta.graphics {
+        if let GraphicsKind::Vnc {
+            listen,
+            port,
+            graphics_index,
+            ..
+        } = g
+        {
+            if let Ok(fd) =
+                dom.open_graphics_fd(*graphics_index, sys::VIR_DOMAIN_OPEN_GRAPHICS_SKIPAUTH)
+            {
+                // SAFETY: Valid Unix socket FD returned by libvirt.
+                let stream = unsafe { UnixStream::from_raw_fd(fd as RawFd) };
+                return Ok(GraphicsStream::VncFd { stream });
+            }
+            if let Some(port) = *port {
+                let host = listen
+                    .as_deref()
+                    .filter(|h| !h.is_empty() && *h != "0.0.0.0")
+                    .unwrap_or("127.0.0.1")
+                    .to_string();
+                return Ok(GraphicsStream::VncTcp { host, port });
+            }
+        }
+    }
+
+    Err(CoreError::GraphicsUnavailable(
+        "VM has no D-Bus or VNC graphics device configured (add `<graphics type='dbus' p2p='yes'>` in Edit VM).".into(),
+    ))
+}
+
+fn list_snapshots_impl(conn: &Connect, uuid: &str) -> CoreResult<Vec<SnapshotInfo>> {
+    let dom = lookup_domain(conn, uuid)?;
+    let snaps = dom.list_all_snapshots(0)?;
+    let mut out = Vec::with_capacity(snaps.len());
+    for snap in snaps {
+        let name = snap.name()?;
+        let is_current = snap.is_current(0).unwrap_or(false);
+        let xml = snap.xml_desc(0).unwrap_or_default();
+        out.push(parse_snapshot_xml(&xml, name, is_current));
+    }
+    out.sort_by_key(|s| std::cmp::Reverse(s.created_at));
+    Ok(out)
+}
+
+fn list_host_usb_impl(conn: &Connect) -> CoreResult<Vec<UsbHostDevice>> {
+    let devices = conn
+        .list_all_node_devices(sys::VIR_CONNECT_LIST_NODE_DEVICES_CAP_USB_DEV)
+        .unwrap_or_default();
+    let mut out = Vec::new();
+    for dev in devices {
+        let Ok(xml) = dev.xml_desc(0) else {
+            continue;
+        };
+        let Ok(doc) = roxmltree::Document::parse(&xml) else {
+            continue;
+        };
+        let mut vendor_id = None;
+        let mut product_id = None;
+        let mut vendor_name = String::new();
+        let mut product_name = String::new();
+
+        for node in doc.descendants() {
+            if node.has_tag_name("vendor") {
+                vendor_id = node.attribute("id").map(str::to_string);
+                vendor_name = node.text().unwrap_or("").trim().to_string();
+            } else if node.has_tag_name("product") {
+                product_id = node.attribute("id").map(str::to_string);
+                product_name = node.text().unwrap_or("").trim().to_string();
+            }
+        }
+
+        if let (Some(vid), Some(pid)) = (vendor_id, product_id) {
+            // Skip Linux Foundation root hubs (0x1d6b).
+            if vid.eq_ignore_ascii_case("0x1d6b") {
+                continue;
+            }
+            let desc = match (vendor_name.is_empty(), product_name.is_empty()) {
+                (false, false) => format!("{vendor_name} {product_name}"),
+                (false, true) => vendor_name,
+                (true, false) => product_name,
+                (true, true) => format!("USB Device {vid}:{pid}"),
+            };
+            out.push(UsbHostDevice {
+                vendor_id: vid,
+                product_id: pid,
+                description: desc,
+                attached: false,
+            });
+        }
+    }
+    Ok(out)
+}
+
+fn create_qcow2_volume_impl(
+    conn: &Connect,
+    pool_dir: &Path,
+    filename: &str,
+    size_gib: u64,
+) -> CoreResult<PathBuf> {
+    let pool_dir_str = pool_dir.to_string_lossy();
+    let pool = conn
+        .lookup_storage_pool_by_target_path(&pool_dir_str)
+        .or_else(|_| conn.lookup_storage_pool_by_name("default"))
+        .map_err(|e| {
+            CoreError::Other(format!(
+                "libvirt storage pool for '{pool_dir_str}' not found (ensure 'default' pool exists): {e}"
+            ))
+        })?;
+
+    if !pool.is_active().unwrap_or(false) {
+        let _ = pool.create(0);
+    }
+
+    let capacity_bytes = size_gib.saturating_mul(1024 * 1024 * 1024);
+    let vol_xml = format!(
+        "<volume type='file'>\n\
+           <name>{}</name>\n\
+           <capacity unit='bytes'>{capacity_bytes}</capacity>\n\
+           <allocation unit='bytes'>0</allocation>\n\
+           <target>\n\
+             <format type='qcow2'/>\n\
+             <compat>1.1</compat>\n\
+             <features><lazy_refcounts/></features>\n\
+           </target>\n\
+         </volume>",
+        xml_escape(filename),
+    );
+
+    let vol = StorageVol::create_xml(&pool, &vol_xml, 0)?;
+    let path = vol.path()?;
+    Ok(PathBuf::from(path))
+}

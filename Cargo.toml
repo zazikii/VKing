@@ -1,0 +1,38 @@
+[workspace]
+members = [
+    "crates/core",
+    "crates/display",
+    "crates/app",
+]
+exclude = ["step0-probe"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.92"
+license = "MIT"
+
+[workspace.dependencies]
+async-channel = "2.5"
+cpal = "0.18"
+gtk4 = { version = "0.11.5", features = ["v4_14"] }
+libc = "0.2"
+memmap2 = "0.9.5"
+qemu-display = "0.2.1"
+roxmltree = "0.21"
+serde_bytes = "0.11"
+thiserror = "2.0"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+virt = { version = "0.5.0", features = ["qemu"] }
+virt-sys = "0.3.2"
+zbus = { version = "5.19", features = ["p2p", "serde_bytes"] }
+
+vmui-core = { path = "crates/core" }
+vmui-display = { path = "crates/display" }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
