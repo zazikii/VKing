@@ -3,6 +3,8 @@
 mod create_wizard;
 mod dialogs;
 mod edit_vm;
+mod setup_dialog;
+mod snapshots;
 mod theme;
 mod vm_list;
 mod window;

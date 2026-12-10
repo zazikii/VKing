@@ -5,6 +5,7 @@ pub mod capabilities;
 pub mod error;
 pub mod libvirt;
 pub mod model;
+pub mod setup_check;
 pub mod vm_builder;
 pub mod xml_patch;
 

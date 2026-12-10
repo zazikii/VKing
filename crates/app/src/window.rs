@@ -35,6 +35,8 @@ struct AppState {
     active_display: Option<(String, vmui_display::VmDisplayWidget)>,
     connecting_display_uuid: Option<String>,
     loaded_edit_uuid: Option<String>,
+    loaded_snap_uuid: Option<String>,
+    connection_error: Option<String>,
 }
 
 impl AppState {
@@ -92,6 +94,8 @@ pub fn build_main_window(app: &Application, uri: String, startup_at: Instant) ->
         active_display: None,
         connecting_display_uuid: None,
         loaded_edit_uuid: None,
+        loaded_snap_uuid: None,
+        connection_error: None,
     }));
 
     let outer = GtkBox::new(Orientation::Vertical, 0);
@@ -692,11 +696,24 @@ pub fn build_main_window(app: &Application, uri: String, startup_at: Instant) ->
                     Rc::clone(&err_detail),
                 );
             }
-            if det.snap_host.first_child().is_none() {
-                let l = Label::new(Some("Snapshot manager attaches in Milestone 6."));
-                l.add_css_class("text-secondary");
-                l.set_halign(Align::Start);
-                det.snap_host.append(&l);
+            let should_load_snap = {
+                let s = st.borrow();
+                s.active_tab == "snapshots"
+                    && s.loaded_snap_uuid.as_deref() != Some(vm.uuid.as_str())
+            };
+            if should_load_snap
+                && let Some(backend) = backend_opt
+                && let Some(win) = win_weak_detail.upgrade()
+            {
+                st.borrow_mut().loaded_snap_uuid = Some(vm.uuid.clone());
+                crate::snapshots::populate_snapshots_panel(
+                    &det.snap_host,
+                    win.upcast_ref::<gtk4::Window>(),
+                    backend,
+                    vm.uuid.clone(),
+                    vm.name.clone(),
+                    Rc::clone(&err_detail),
+                );
             }
         })
     };
@@ -990,9 +1007,16 @@ pub fn build_main_window(app: &Application, uri: String, startup_at: Instant) ->
         empty_cta.connect_clicked(move |_| open());
     }
     {
-        let err_cb = Rc::clone(&show_error);
+        let win_weak = window.downgrade();
+        let st = Rc::clone(&state);
         setup_btn.connect_clicked(move |_| {
-            err_cb("Setup Check panel arrives in Milestone 6.".into());
+            if let Some(win) = win_weak.upgrade() {
+                let (b, err) = {
+                    let s = st.borrow();
+                    (s.backend.clone(), s.connection_error.clone())
+                };
+                crate::setup_dialog::open_setup_check_dialog(&win, b, err);
+            }
         });
     }
 
@@ -1062,10 +1086,15 @@ pub fn build_main_window(app: &Application, uri: String, startup_at: Instant) ->
         let backend: Arc<dyn Backend> = match conn_rx.recv().await {
             Ok(Ok(b)) => b,
             Ok(Err(e)) => {
+                let msg = e.to_string();
+                st_async.borrow_mut().connection_error = Some(msg.clone());
                 if let Some(p) = conn_pill_weak.upgrade() {
                     p.set_text(&format!("Disconnected ({uri_label})"));
                 }
-                err_async(format!("Could not connect to {uri_label}: {e}"));
+                err_async(format!("Could not connect to {uri_label}: {msg}"));
+                if let Some(win) = win_weak.upgrade() {
+                    crate::setup_dialog::open_setup_check_dialog(&win, None, Some(msg));
+                }
                 return;
             }
             Err(_) => return,
@@ -1074,6 +1103,13 @@ pub fn build_main_window(app: &Application, uri: String, startup_at: Instant) ->
         st_async.borrow_mut().backend = Some(Arc::clone(&backend));
         if let Some(p) = conn_pill_weak.upgrade() {
             p.set_text(&uri_label);
+        }
+
+        // First-start Setup Check (only opens automatically on first run).
+        if crate::setup_dialog::is_first_start()
+            && let Some(win) = win_weak.upgrade()
+        {
+            crate::setup_dialog::open_setup_check_dialog(&win, Some(Arc::clone(&backend)), None);
         }
 
         // Visibility-gated stats: pause completely when hidden or minimized (~0% idle CPU).
