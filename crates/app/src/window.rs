@@ -1,0 +1,979 @@
+//! Main Zaziki UI window shell: VM list, live metrics, power controls,
+//! visibility-gated stats, keyboard shortcuts, and tab host for Screen / Edit / Snapshots.
+
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::Instant;
+
+use gtk4::prelude::*;
+use gtk4::{
+    Align, Application, ApplicationWindow, Box as GtkBox, Button, EventControllerKey, Image, Label,
+    ListBox, Orientation, Paned, ScrolledWindow, SearchEntry, SelectionMode, Stack,
+    StackTransitionType, gdk, glib,
+};
+use tracing::info;
+use vmui_core::{
+    APP_NAME, Backend, BackendEvent, LibvirtBackend, VmState, VmStats, VmSummary, format_mib,
+    format_rate,
+};
+
+use crate::dialogs::{confirm_action, confirm_delete_vm, show_shortcuts_dialog};
+use crate::theme::bind_reduced_motion;
+use crate::vm_list::{StatusPill, VmRowWidgets, sync_vm_list};
+
+struct AppState {
+    backend: Option<Arc<dyn Backend>>,
+    vms: Vec<VmSummary>,
+    stats: HashMap<String, VmStats>,
+    selected_uuid: Option<String>,
+    filter: String,
+    active_tab: String,
+    rows: HashMap<String, VmRowWidgets>,
+    row_order: Vec<String>,
+}
+
+impl AppState {
+    fn selected_vm(&self) -> Option<&VmSummary> {
+        let uuid = self.selected_uuid.as_deref()?;
+        self.vms.iter().find(|v| v.uuid == uuid)
+    }
+}
+
+struct DetailWidgets {
+    stack: Stack,
+    name_label: Label,
+    pill: StatusPill,
+    subtitle_label: Label,
+    cpu_val: Label,
+    ram_val: Label,
+    disk_val: Label,
+    net_val: Label,
+    start_btn: Button,
+    shutdown_btn: Button,
+    reboot_btn: Button,
+    pause_btn: Button,
+    save_btn: Button,
+    force_off_btn: Button,
+    delete_btn: Button,
+    tab_stack: Stack,
+    tab_screen_btn: Button,
+    tab_edit_btn: Button,
+    tab_snap_btn: Button,
+    screen_host: GtkBox,
+    edit_host: GtkBox,
+    snap_host: GtkBox,
+    notes_box: GtkBox,
+}
+
+pub fn build_main_window(app: &Application, uri: String, startup_at: Instant) -> ApplicationWindow {
+    let window = ApplicationWindow::builder()
+        .application(app)
+        .title(APP_NAME)
+        .default_width(1240)
+        .default_height(780)
+        .build();
+    window.add_css_class("zaziki-root");
+    bind_reduced_motion(&window);
+
+    let state = Rc::new(RefCell::new(AppState {
+        backend: None,
+        vms: Vec::new(),
+        stats: HashMap::new(),
+        selected_uuid: None,
+        filter: String::new(),
+        active_tab: "screen".to_string(),
+        rows: HashMap::new(),
+        row_order: Vec::new(),
+    }));
+
+    let outer = GtkBox::new(Orientation::Vertical, 0);
+
+    // -------------------------------------------------------------------------
+    // Top bar
+    // -------------------------------------------------------------------------
+    let topbar = GtkBox::new(Orientation::Horizontal, 10);
+    topbar.add_css_class("zaziki-topbar");
+
+    let brand = Label::new(Some(APP_NAME));
+    brand.add_css_class("heading-xl");
+    topbar.append(&brand);
+
+    let conn_pill = Label::new(Some(&format!("Connecting to {uri}...")));
+    conn_pill.add_css_class("mono-sm");
+    conn_pill.set_hexpand(true);
+    conn_pill.set_halign(Align::Start);
+    conn_pill.set_margin_start(6);
+    topbar.append(&conn_pill);
+
+    let new_vm_btn = Button::with_label("+ New VM");
+    new_vm_btn.add_css_class("primary-action");
+    new_vm_btn.set_tooltip_text(Some("Create a new VM (Ctrl+N)"));
+    topbar.append(&new_vm_btn);
+
+    let setup_btn = Button::with_label("Setup Check");
+    setup_btn.set_tooltip_text(Some(
+        "Verify KVM, libvirt, permissions, network, UEFI & btrfs",
+    ));
+    topbar.append(&setup_btn);
+
+    let shortcuts_btn = Button::with_label("?");
+    shortcuts_btn.add_css_class("flat-btn");
+    shortcuts_btn.set_tooltip_text(Some("Keyboard shortcuts (?)"));
+    topbar.append(&shortcuts_btn);
+
+    outer.append(&topbar);
+
+    // Dismissible error / info banner
+    let banner_box = GtkBox::new(Orientation::Horizontal, 8);
+    banner_box.add_css_class("error-banner");
+    banner_box.set_margin_top(6);
+    banner_box.set_margin_start(12);
+    banner_box.set_margin_end(12);
+    banner_box.set_visible(false);
+
+    let banner_label = Label::new(None);
+    banner_label.set_hexpand(true);
+    banner_label.set_halign(Align::Start);
+    banner_label.set_wrap(true);
+    banner_box.append(&banner_label);
+
+    let banner_close = Button::with_label("Dismiss");
+    banner_close.add_css_class("flat-btn");
+    let banner_ref = banner_box.downgrade();
+    banner_close.connect_clicked(move |_| {
+        if let Some(b) = banner_ref.upgrade() {
+            b.set_visible(false);
+        }
+    });
+    banner_box.append(&banner_close);
+    outer.append(&banner_box);
+
+    // -------------------------------------------------------------------------
+    // Split body: Sidebar (VM List) | Main Pane (Selected VM)
+    // -------------------------------------------------------------------------
+    let paned = Paned::new(Orientation::Horizontal);
+    paned.set_vexpand(true);
+    paned.set_position(320);
+    paned.set_shrink_start_child(false);
+    paned.set_shrink_end_child(false);
+
+    // Left sidebar
+    let sidebar = GtkBox::new(Orientation::Vertical, 6);
+    sidebar.add_css_class("zaziki-sidebar");
+    sidebar.set_width_request(280);
+
+    let search = SearchEntry::new();
+    search.set_placeholder_text(Some("Filter VMs... (Ctrl+F)"));
+    search.set_margin_top(10);
+    search.set_margin_start(10);
+    search.set_margin_end(10);
+    sidebar.append(&search);
+
+    let sidebar_stack = Stack::new();
+    sidebar_stack.set_transition_type(StackTransitionType::Crossfade);
+    sidebar_stack.set_transition_duration(120);
+    sidebar_stack.set_vexpand(true);
+
+    let list_box = ListBox::new();
+    list_box.add_css_class("vm-list");
+    list_box.set_selection_mode(SelectionMode::Single);
+
+    let list_scroller = ScrolledWindow::builder()
+        .vexpand(true)
+        .child(&list_box)
+        .build();
+    sidebar_stack.add_named(&list_scroller, Some("list"));
+
+    // Expressive empty state (respects .reduced-motion)
+    let empty_box = GtkBox::new(Orientation::Vertical, 10);
+    empty_box.set_valign(Align::Center);
+    empty_box.set_halign(Align::Center);
+    empty_box.set_margin_start(20);
+    empty_box.set_margin_end(20);
+
+    let empty_glyph = Image::from_icon_name("computer-symbolic");
+    empty_glyph.set_pixel_size(44);
+    empty_glyph.add_css_class("empty-state-glyph");
+    empty_box.append(&empty_glyph);
+
+    let empty_title = Label::new(Some("No VMs yet"));
+    empty_title.add_css_class("heading-lg");
+    empty_box.append(&empty_title);
+
+    let empty_sub = Label::new(Some(
+        "Create a Linux or Windows 11 VM, or start libvirt to see existing virt-manager VMs.",
+    ));
+    empty_sub.add_css_class("text-secondary");
+    empty_sub.set_wrap(true);
+    empty_sub.set_justify(gtk4::Justification::Center);
+    empty_box.append(&empty_sub);
+
+    let empty_cta = Button::with_label("Create your first VM");
+    empty_cta.add_css_class("primary-action");
+    empty_box.append(&empty_cta);
+    sidebar_stack.add_named(&empty_box, Some("empty"));
+
+    sidebar.append(&sidebar_stack);
+    paned.set_start_child(Some(&sidebar));
+
+    // Right main pane
+    let detail_stack = Stack::new();
+    detail_stack.add_css_class("zaziki-main");
+    detail_stack.set_transition_type(StackTransitionType::Crossfade);
+    detail_stack.set_transition_duration(120);
+    detail_stack.set_hexpand(true);
+    detail_stack.set_vexpand(true);
+
+    let no_sel = GtkBox::new(Orientation::Vertical, 8);
+    no_sel.set_valign(Align::Center);
+    no_sel.set_halign(Align::Center);
+    let no_sel_glyph = Image::from_icon_name("video-display-symbolic");
+    no_sel_glyph.set_pixel_size(40);
+    no_sel_glyph.add_css_class("empty-state-glyph");
+    no_sel.append(&no_sel_glyph);
+    let no_sel_lbl = Label::new(Some("Select a virtual machine"));
+    no_sel_lbl.add_css_class("heading-lg");
+    no_sel.append(&no_sel_lbl);
+    detail_stack.add_named(&no_sel, Some("none"));
+
+    // Selected VM view
+    let vm_view = GtkBox::new(Orientation::Vertical, 0);
+
+    let header = GtkBox::new(Orientation::Vertical, 10);
+    header.add_css_class("zaziki-panel-header");
+
+    let header_row = GtkBox::new(Orientation::Horizontal, 10);
+    let name_label = Label::new(Some(""));
+    name_label.add_css_class("heading-xl");
+    name_label.set_halign(Align::Start);
+
+    let pill = StatusPill::new(VmState::ShutOff);
+
+    let subtitle_label = Label::new(Some(""));
+    subtitle_label.add_css_class("mono-sm");
+    subtitle_label.set_hexpand(true);
+    subtitle_label.set_halign(Align::Start);
+    subtitle_label.set_margin_start(6);
+
+    header_row.append(&name_label);
+    header_row.append(&pill.container);
+    header_row.append(&subtitle_label);
+    header.append(&header_row);
+
+    // Controls + Tab bar
+    let ctrl_row = GtkBox::new(Orientation::Horizontal, 6);
+    let start_btn = Button::with_label("Start");
+    start_btn.add_css_class("primary-action");
+    let shutdown_btn = Button::with_label("Shut Down");
+    let reboot_btn = Button::with_label("Reboot");
+    let pause_btn = Button::with_label("Pause");
+    let save_btn = Button::with_label("Save State");
+    let force_off_btn = Button::with_label("Force Off");
+    force_off_btn.add_css_class("destructive-action");
+    let delete_btn = Button::with_label("Delete");
+    delete_btn.add_css_class("destructive-action");
+
+    ctrl_row.append(&start_btn);
+    ctrl_row.append(&shutdown_btn);
+    ctrl_row.append(&reboot_btn);
+    ctrl_row.append(&pause_btn);
+    ctrl_row.append(&save_btn);
+    ctrl_row.append(&force_off_btn);
+    ctrl_row.append(&delete_btn);
+
+    let spacer = GtkBox::new(Orientation::Horizontal, 0);
+    spacer.set_hexpand(true);
+    ctrl_row.append(&spacer);
+
+    let tab_screen_btn = Button::with_label("Screen");
+    tab_screen_btn.add_css_class("tab-btn");
+    tab_screen_btn.add_css_class("active-tab");
+    let tab_edit_btn = Button::with_label("Edit");
+    tab_edit_btn.add_css_class("tab-btn");
+    let tab_snap_btn = Button::with_label("Snapshots");
+    tab_snap_btn.add_css_class("tab-btn");
+
+    ctrl_row.append(&tab_screen_btn);
+    ctrl_row.append(&tab_edit_btn);
+    ctrl_row.append(&tab_snap_btn);
+    header.append(&ctrl_row);
+
+    // Compact live metric chips row
+    let metrics_row = GtkBox::new(Orientation::Horizontal, 8);
+    let (cpu_chip, cpu_val) = metric_chip("CPU");
+    let (ram_chip, ram_val) = metric_chip("MEMORY");
+    let (disk_chip, disk_val) = metric_chip("DISK I/O");
+    let (net_chip, net_val) = metric_chip("NETWORK");
+    metrics_row.append(&cpu_chip);
+    metrics_row.append(&ram_chip);
+    metrics_row.append(&disk_chip);
+    metrics_row.append(&net_chip);
+    header.append(&metrics_row);
+
+    let notes_box = GtkBox::new(Orientation::Vertical, 4);
+    notes_box.set_visible(false);
+    header.append(&notes_box);
+
+    vm_view.append(&header);
+
+    // Tab content stack
+    let tab_stack = Stack::new();
+    tab_stack.set_transition_type(StackTransitionType::Crossfade);
+    tab_stack.set_transition_duration(120);
+    tab_stack.set_vexpand(true);
+    tab_stack.set_hexpand(true);
+
+    let screen_host = GtkBox::new(Orientation::Vertical, 0);
+    screen_host.set_vexpand(true);
+    screen_host.set_hexpand(true);
+    tab_stack.add_named(&screen_host, Some("screen"));
+
+    let edit_host = GtkBox::new(Orientation::Vertical, 8);
+    edit_host.set_margin_top(14);
+    edit_host.set_margin_bottom(14);
+    edit_host.set_margin_start(16);
+    edit_host.set_margin_end(16);
+    tab_stack.add_named(&edit_host, Some("edit"));
+
+    let snap_host = GtkBox::new(Orientation::Vertical, 8);
+    snap_host.set_margin_top(14);
+    snap_host.set_margin_bottom(14);
+    snap_host.set_margin_start(16);
+    snap_host.set_margin_end(16);
+    tab_stack.add_named(&snap_host, Some("snapshots"));
+
+    vm_view.append(&tab_stack);
+    detail_stack.add_named(&vm_view, Some("detail"));
+
+    paned.set_end_child(Some(&detail_stack));
+    outer.append(&paned);
+    window.set_child(Some(&outer));
+
+    let details = Rc::new(DetailWidgets {
+        stack: detail_stack,
+        name_label,
+        pill,
+        subtitle_label,
+        cpu_val,
+        ram_val,
+        disk_val,
+        net_val,
+        start_btn,
+        shutdown_btn,
+        reboot_btn,
+        pause_btn,
+        save_btn,
+        force_off_btn,
+        delete_btn,
+        tab_stack,
+        tab_screen_btn,
+        tab_edit_btn,
+        tab_snap_btn,
+        screen_host,
+        edit_host,
+        snap_host,
+        notes_box,
+    });
+
+    let show_error: Rc<dyn Fn(String)> = {
+        let b_box = banner_box.downgrade();
+        let b_lbl = banner_label.downgrade();
+        Rc::new(move |msg: String| {
+            if let (Some(b), Some(l)) = (b_box.upgrade(), b_lbl.upgrade()) {
+                l.set_text(&msg);
+                b.set_visible(true);
+            }
+        })
+    };
+
+    // Helper to refresh the detail header and tab placeholders from AppState.
+    let refresh_detail: Rc<dyn Fn()> = {
+        let st = Rc::clone(&state);
+        let det = Rc::clone(&details);
+        Rc::new(move || {
+            let st_ref = st.borrow();
+            let Some(vm) = st_ref.selected_vm() else {
+                det.stack.set_visible_child_name("none");
+                return;
+            };
+            det.stack.set_visible_child_name("detail");
+            det.name_label.set_text(&vm.name);
+            det.pill.update(vm.state);
+
+            let gfx_desc = if vm.graphics.is_empty() {
+                "No graphics".to_string()
+            } else {
+                vm.graphics
+                    .iter()
+                    .map(|g| match g {
+                        vmui_core::GraphicsKind::Dbus {
+                            p2p: true,
+                            gl: true,
+                            ..
+                        } => "D-Bus P2P (GL)",
+                        vmui_core::GraphicsKind::Dbus {
+                            p2p: true,
+                            gl: false,
+                            ..
+                        } => "D-Bus P2P",
+                        vmui_core::GraphicsKind::Dbus { .. } => "D-Bus",
+                        vmui_core::GraphicsKind::Vnc { .. } => "VNC",
+                        vmui_core::GraphicsKind::Spice { .. } => "SPICE",
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            det.subtitle_label.set_text(&format!(
+                "{} vCPU  ·  {}  ·  {}",
+                vm.vcpus,
+                format_mib(vm.memory_mib),
+                gfx_desc
+            ));
+
+            let s = st_ref.stats.get(&vm.uuid).copied().unwrap_or_default();
+            if vm.state.is_running() {
+                det.cpu_val.set_text(&format!("{:.1}%", s.cpu_percent));
+                det.ram_val.set_text(&format!(
+                    "{} / {}",
+                    format_mib(s.ram_used_mib),
+                    format_mib(vm.memory_mib)
+                ));
+                det.disk_val.set_text(&format!(
+                    "R {} · W {}",
+                    format_rate(s.disk_read_bps),
+                    format_rate(s.disk_write_bps)
+                ));
+                det.net_val.set_text(&format!(
+                    "↓ {} · ↑ {}",
+                    format_rate(s.net_rx_bps),
+                    format_rate(s.net_tx_bps)
+                ));
+            } else {
+                det.cpu_val.set_text("—");
+                det.ram_val
+                    .set_text(&format!("0 / {}", format_mib(vm.memory_mib)));
+                det.disk_val.set_text("—");
+                det.net_val.set_text("—");
+            }
+
+            // Button sensitivity & labels
+            match vm.state {
+                VmState::Running => {
+                    det.start_btn.set_label("Start");
+                    det.start_btn.set_sensitive(false);
+                    det.shutdown_btn.set_sensitive(true);
+                    det.reboot_btn.set_sensitive(true);
+                    det.pause_btn.set_label("Pause");
+                    det.pause_btn.set_sensitive(true);
+                    det.save_btn.set_sensitive(true);
+                    det.force_off_btn.set_sensitive(true);
+                }
+                VmState::Paused => {
+                    det.start_btn.set_label("Resume");
+                    det.start_btn.set_sensitive(true);
+                    det.shutdown_btn.set_sensitive(false);
+                    det.reboot_btn.set_sensitive(false);
+                    det.pause_btn.set_label("Resume");
+                    det.pause_btn.set_sensitive(true);
+                    det.save_btn.set_sensitive(true);
+                    det.force_off_btn.set_sensitive(true);
+                }
+                VmState::ShuttingDown => {
+                    det.start_btn.set_label("Start");
+                    det.start_btn.set_sensitive(false);
+                    det.shutdown_btn.set_sensitive(false);
+                    det.reboot_btn.set_sensitive(false);
+                    det.pause_btn.set_sensitive(false);
+                    det.save_btn.set_sensitive(false);
+                    det.force_off_btn.set_sensitive(true);
+                }
+                _ => {
+                    det.start_btn.set_label(if vm.has_managed_save {
+                        "Restore Saved"
+                    } else {
+                        "Start"
+                    });
+                    det.start_btn.set_sensitive(true);
+                    det.shutdown_btn.set_sensitive(false);
+                    det.reboot_btn.set_sensitive(false);
+                    det.pause_btn.set_label("Pause");
+                    det.pause_btn.set_sensitive(false);
+                    det.save_btn.set_sensitive(false);
+                    det.force_off_btn.set_sensitive(false);
+                }
+            }
+            det.delete_btn.set_sensitive(true);
+
+            // Fallback / Windows 3D notices
+            while let Some(c) = det.notes_box.first_child() {
+                det.notes_box.remove(&c);
+            }
+            if vm.fallback_notes.is_empty() {
+                det.notes_box.set_visible(false);
+            } else {
+                det.notes_box.set_visible(true);
+                for note in &vm.fallback_notes {
+                    let lbl = Label::new(Some(note));
+                    lbl.add_css_class("warn-banner");
+                    lbl.set_halign(Align::Start);
+                    lbl.set_wrap(true);
+                    det.notes_box.append(&lbl);
+                }
+            }
+
+            // Placeholder content inside tabs until Milestones 3, 4, 6 plug in.
+            if det.screen_host.first_child().is_none() {
+                let p = vmui_display::placeholder_widget(&vm.name);
+                p.set_vexpand(true);
+                det.screen_host.append(&p);
+            }
+            if det.edit_host.first_child().is_none() {
+                let l = Label::new(Some(
+                    "Surgical XML & hardware editor attaches in Milestone 4.",
+                ));
+                l.add_css_class("text-secondary");
+                l.set_halign(Align::Start);
+                det.edit_host.append(&l);
+            }
+            if det.snap_host.first_child().is_none() {
+                let l = Label::new(Some("Snapshot manager attaches in Milestone 6."));
+                l.add_css_class("text-secondary");
+                l.set_halign(Align::Start);
+                det.snap_host.append(&l);
+            }
+        })
+    };
+
+    // Helper to refresh the sidebar list & empty state.
+    let refresh_sidebar: Rc<dyn Fn()> = {
+        let st = Rc::clone(&state);
+        let lb = list_box.downgrade();
+        let ss = sidebar_stack.downgrade();
+        let ref_det = Rc::clone(&refresh_detail);
+        Rc::new(move || {
+            let Some(lb) = lb.upgrade() else { return };
+            let Some(ss) = ss.upgrade() else { return };
+            {
+                let mut st_mut = st.borrow_mut();
+                if st_mut.vms.is_empty() {
+                    ss.set_visible_child_name("empty");
+                    st_mut.selected_uuid = None;
+                } else {
+                    ss.set_visible_child_name("list");
+                    let vms_clone = st_mut.vms.clone();
+                    let stats_clone = st_mut.stats.clone();
+                    let filter_clone = st_mut.filter.clone();
+                    let AppState {
+                        ref mut rows,
+                        ref mut row_order,
+                        ..
+                    } = *st_mut;
+                    sync_vm_list(
+                        &lb,
+                        rows,
+                        row_order,
+                        &vms_clone,
+                        &stats_clone,
+                        &filter_clone,
+                    );
+                    if let Some(sel) = lb.selected_row() {
+                        st_mut.selected_uuid = Some(sel.widget_name().to_string());
+                    }
+                }
+            }
+            ref_det();
+        })
+    };
+
+    // Selection change in sidebar
+    {
+        let st = Rc::clone(&state);
+        let ref_det = Rc::clone(&refresh_detail);
+        list_box.connect_row_selected(move |_, row| {
+            let next_uuid = row.map(|r| r.widget_name().to_string());
+            let changed = {
+                let mut st_mut = st.borrow_mut();
+                if st_mut.selected_uuid != next_uuid {
+                    st_mut.selected_uuid = next_uuid;
+                    true
+                } else {
+                    false
+                }
+            };
+            if changed {
+                ref_det();
+            }
+        });
+    }
+
+    // Search filter
+    {
+        let st = Rc::clone(&state);
+        let ref_sb = Rc::clone(&refresh_sidebar);
+        search.connect_search_changed(move |entry| {
+            st.borrow_mut().filter = entry.text().to_string();
+            ref_sb();
+        });
+    }
+
+    // Tab switching helper
+    let switch_tab: Rc<dyn Fn(&str)> = {
+        let st = Rc::clone(&state);
+        let det = Rc::clone(&details);
+        Rc::new(move |tab: &str| {
+            st.borrow_mut().active_tab = tab.to_string();
+            det.tab_stack.set_visible_child_name(tab);
+            for (btn, name) in [
+                (&det.tab_screen_btn, "screen"),
+                (&det.tab_edit_btn, "edit"),
+                (&det.tab_snap_btn, "snapshots"),
+            ] {
+                if name == tab {
+                    btn.add_css_class("active-tab");
+                } else {
+                    btn.remove_css_class("active-tab");
+                }
+            }
+        })
+    };
+
+    {
+        let sw = Rc::clone(&switch_tab);
+        details
+            .tab_screen_btn
+            .connect_clicked(move |_| sw("screen"));
+    }
+    {
+        let sw = Rc::clone(&switch_tab);
+        details.tab_edit_btn.connect_clicked(move |_| sw("edit"));
+    }
+    {
+        let sw = Rc::clone(&switch_tab);
+        details
+            .tab_snap_btn
+            .connect_clicked(move |_| sw("snapshots"));
+    }
+
+    // Spawn a backend action off the UI thread and surface any error in the banner.
+    let run_vm_action = {
+        let st = Rc::clone(&state);
+        let err_cb = Rc::clone(&show_error);
+        Rc::new(
+            move |op: fn(&dyn Backend, &str) -> vmui_core::CoreResult<()>| {
+                let (backend, uuid) = {
+                    let s = st.borrow();
+                    (s.backend.clone(), s.selected_uuid.clone())
+                };
+                let (Some(backend), Some(uuid)) = (backend, uuid) else {
+                    return;
+                };
+                let (tx, rx) = async_channel::bounded(1);
+                std::thread::spawn(move || {
+                    let _ = tx.send_blocking(op(backend.as_ref(), &uuid));
+                });
+                let err_cb = Rc::clone(&err_cb);
+                glib::spawn_future_local(async move {
+                    if let Ok(Err(e)) = rx.recv().await {
+                        err_cb(e.to_string());
+                    }
+                });
+            },
+        )
+    };
+
+    // Wire power controls
+    {
+        let st = Rc::clone(&state);
+        let run = Rc::clone(&run_vm_action);
+        details.start_btn.connect_clicked(move |_| {
+            let is_paused = st
+                .borrow()
+                .selected_vm()
+                .map(|v| v.state == VmState::Paused)
+                .unwrap_or(false);
+            if is_paused {
+                run(|b, id| b.resume_vm(id));
+            } else {
+                run(|b, id| b.start_vm(id));
+            }
+        });
+    }
+    {
+        let run = Rc::clone(&run_vm_action);
+        details
+            .shutdown_btn
+            .connect_clicked(move |_| run(|b, id| b.shutdown_vm(id)));
+    }
+    {
+        let run = Rc::clone(&run_vm_action);
+        details
+            .reboot_btn
+            .connect_clicked(move |_| run(|b, id| b.reboot_vm(id)));
+    }
+    {
+        let st = Rc::clone(&state);
+        let run = Rc::clone(&run_vm_action);
+        details.pause_btn.connect_clicked(move |_| {
+            let is_paused = st
+                .borrow()
+                .selected_vm()
+                .map(|v| v.state == VmState::Paused)
+                .unwrap_or(false);
+            if is_paused {
+                run(|b, id| b.resume_vm(id));
+            } else {
+                run(|b, id| b.pause_vm(id));
+            }
+        });
+    }
+    {
+        let run = Rc::clone(&run_vm_action);
+        details
+            .save_btn
+            .connect_clicked(move |_| run(|b, id| b.save_vm_state(id)));
+    }
+    {
+        let win_weak = window.downgrade();
+        let st = Rc::clone(&state);
+        let run = Rc::clone(&run_vm_action);
+        details.force_off_btn.connect_clicked(move |_| {
+            let Some(win) = win_weak.upgrade() else {
+                return;
+            };
+            let name = st
+                .borrow()
+                .selected_vm()
+                .map(|v| v.name.clone())
+                .unwrap_or_else(|| "this VM".into());
+            let run = Rc::clone(&run);
+            confirm_action(
+                &win,
+                &format!("Force off '{name}'?"),
+                "Forcing power off cuts power immediately like unplugging a machine. Unsaved data in the guest may be lost.",
+                "Force Off",
+                true,
+                move || run(|b, id| b.force_off_vm(id)),
+            );
+        });
+    }
+    {
+        let win_weak = window.downgrade();
+        let st = Rc::clone(&state);
+        let err_cb = Rc::clone(&show_error);
+        details.delete_btn.connect_clicked(move |_| {
+            let Some(win) = win_weak.upgrade() else {
+                return;
+            };
+            let (backend, vm) = {
+                let s = st.borrow();
+                (s.backend.clone(), s.selected_vm().cloned())
+            };
+            let (Some(backend), Some(vm)) = (backend, vm) else {
+                return;
+            };
+            let err_cb = Rc::clone(&err_cb);
+            let vm_uuid = vm.uuid.clone();
+            confirm_delete_vm(&win, &vm, move |opts| {
+                let backend = Arc::clone(&backend);
+                let uuid = vm_uuid.clone();
+                let (tx, rx) = async_channel::bounded(1);
+                std::thread::spawn(move || {
+                    let _ = tx.send_blocking(backend.delete_vm(&uuid, opts));
+                });
+                let err_cb = Rc::clone(&err_cb);
+                glib::spawn_future_local(async move {
+                    if let Ok(Err(e)) = rx.recv().await {
+                        err_cb(e.to_string());
+                    }
+                });
+            });
+        });
+    }
+
+    // Header shortcuts button
+    {
+        let win_weak = window.downgrade();
+        shortcuts_btn.connect_clicked(move |_| {
+            if let Some(win) = win_weak.upgrade() {
+                show_shortcuts_dialog(&win);
+            }
+        });
+    }
+    {
+        let err_cb = Rc::clone(&show_error);
+        new_vm_btn.connect_clicked(move |_| {
+            err_cb("Create VM wizard arrives in Milestone 5.".into());
+        });
+    }
+    {
+        let err_cb = Rc::clone(&show_error);
+        empty_cta.connect_clicked(move |_| {
+            err_cb("Create VM wizard arrives in Milestone 5.".into());
+        });
+    }
+    {
+        let err_cb = Rc::clone(&show_error);
+        setup_btn.connect_clicked(move |_| {
+            err_cb("Setup Check panel arrives in Milestone 6.".into());
+        });
+    }
+
+    // Global keyboard shortcuts
+    let key_ctrl = EventControllerKey::new();
+    {
+        let search_weak = search.downgrade();
+        let win_weak = window.downgrade();
+        let sw = Rc::clone(&switch_tab);
+        key_ctrl.connect_key_pressed(move |_, key, _, mods| {
+            let ctrl = mods.contains(gdk::ModifierType::CONTROL_MASK);
+            let alt = mods.contains(gdk::ModifierType::ALT_MASK);
+            if ctrl && (key == gdk::Key::f || key == gdk::Key::F) {
+                if let Some(s) = search_weak.upgrade() {
+                    let _ = s.grab_focus();
+                }
+                return glib::Propagation::Stop;
+            }
+            if alt && key == gdk::Key::_1 {
+                sw("screen");
+                return glib::Propagation::Stop;
+            }
+            if alt && key == gdk::Key::_2 {
+                sw("edit");
+                return glib::Propagation::Stop;
+            }
+            if alt && key == gdk::Key::_3 {
+                sw("snapshots");
+                return glib::Propagation::Stop;
+            }
+            if key == gdk::Key::question && !ctrl && !alt {
+                if let Some(w) = win_weak.upgrade() {
+                    show_shortcuts_dialog(&w);
+                }
+                return glib::Propagation::Stop;
+            }
+            if key == gdk::Key::F11
+                && let Some(w) = win_weak.upgrade()
+            {
+                if w.is_fullscreen() {
+                    w.unfullscreen();
+                } else {
+                    w.fullscreen();
+                }
+                return glib::Propagation::Stop;
+            }
+            glib::Propagation::Proceed
+        });
+    }
+    window.add_controller(key_ctrl);
+
+    // Connect libvirt off the UI thread
+    let (conn_tx, conn_rx) = async_channel::bounded(1);
+    let uri_bg = uri.clone();
+    std::thread::spawn(move || {
+        let _ = conn_tx.send_blocking(LibvirtBackend::connect(uri_bg));
+    });
+
+    let conn_pill_weak = conn_pill.downgrade();
+    let win_weak = window.downgrade();
+    let st_async = Rc::clone(&state);
+    let ref_sb = Rc::clone(&refresh_sidebar);
+    let err_async = Rc::clone(&show_error);
+    let uri_label = uri;
+
+    glib::spawn_future_local(async move {
+        let backend: Arc<dyn Backend> = match conn_rx.recv().await {
+            Ok(Ok(b)) => b,
+            Ok(Err(e)) => {
+                if let Some(p) = conn_pill_weak.upgrade() {
+                    p.set_text(&format!("Disconnected ({uri_label})"));
+                }
+                err_async(format!("Could not connect to {uri_label}: {e}"));
+                return;
+            }
+            Err(_) => return,
+        };
+
+        st_async.borrow_mut().backend = Some(Arc::clone(&backend));
+        if let Some(p) = conn_pill_weak.upgrade() {
+            p.set_text(&uri_label);
+        }
+
+        // Visibility-gated stats: pause completely when hidden or minimized (~0% idle CPU).
+        let is_visible_flag = Rc::new(Cell::new(true));
+        backend.set_stats_visible(true);
+        if let Some(win) = win_weak.upgrade() {
+            let b_hide = Arc::clone(&backend);
+            let f_hide = Rc::clone(&is_visible_flag);
+            win.connect_hide(move |_| {
+                f_hide.set(false);
+                b_hide.set_stats_visible(false);
+            });
+            let b_show = Arc::clone(&backend);
+            let f_show = Rc::clone(&is_visible_flag);
+            win.connect_show(move |_| {
+                f_show.set(true);
+                b_show.set_stats_visible(true);
+            });
+            if let Some(surface) = win.surface()
+                && let Ok(toplevel) = surface.downcast::<gdk::Toplevel>()
+            {
+                let b_min = Arc::clone(&backend);
+                let f_min = Rc::clone(&is_visible_flag);
+                toplevel.connect_state_notify(move |t| {
+                    let minimized = t.state().contains(gdk::ToplevelState::MINIMIZED);
+                    let visible = !minimized;
+                    if f_min.get() != visible {
+                        f_min.set(visible);
+                        b_min.set_stats_visible(visible);
+                    }
+                });
+            }
+        }
+
+        let mut logged_startup = false;
+        let events = backend.events();
+        while let Ok(ev) = events.recv().await {
+            match ev {
+                BackendEvent::DomainListUpdated(vms) => {
+                    st_async.borrow_mut().vms = vms;
+                    ref_sb();
+                    if !logged_startup {
+                        logged_startup = true;
+                        info!(
+                            "startup to usable VM list: {} ms",
+                            startup_at.elapsed().as_millis()
+                        );
+                    }
+                }
+                BackendEvent::StatsUpdated(map) => {
+                    st_async.borrow_mut().stats = map;
+                    ref_sb();
+                }
+                BackendEvent::DomainLifecycle { .. } => {}
+                BackendEvent::BackendError(msg) => err_async(msg),
+            }
+        }
+    });
+
+    window
+}
+
+fn metric_chip(title: &str) -> (GtkBox, Label) {
+    let chip = GtkBox::new(Orientation::Vertical, 2);
+    chip.add_css_class("metric-chip");
+    chip.set_hexpand(true);
+
+    let k = Label::new(Some(title));
+    k.add_css_class("mono-sm");
+    k.set_halign(Align::Start);
+
+    let v = Label::new(Some("—"));
+    v.add_css_class("mono");
+    v.set_halign(Align::Start);
+
+    chip.append(&k);
+    chip.append(&v);
+    (chip, v)
+}

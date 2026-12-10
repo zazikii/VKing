@@ -1,0 +1,369 @@
+/* ============================================================================
+ * Zaziki UI — Single Swappable Theme File for vmui
+ *
+ * All colours, fonts, radii, spacing, and transitions live in this file.
+ * Swap this file to reskin the entire application.
+ * ============================================================================ */
+
+@define-color bg_root        #0a0b0e;
+@define-color bg_surface     #111318;
+@define-color bg_elevated    #181b22;
+@define-color bg_hover       #20242e;
+@define-color bg_selected    #252b37;
+
+@define-color border_subtle  #232732;
+@define-color border_strong  #343b4a;
+
+@define-color text_primary   #f0f2f6;
+@define-color text_secondary #9ea6b5;
+@define-color text_muted     #6b7280;
+
+/* Muted semantic accents — status only */
+@define-color status_running #4ead7b;
+@define-color status_paused  #c99a4b;
+@define-color status_saved   #6c8ec9;
+@define-color status_stopped #727b8a;
+@define-color status_error   #c95d63;
+
+@define-color accent_focus   #94a3b8;
+
+/* ----------------------------------------------------------------------------
+ * Base surfaces & typography
+ * ---------------------------------------------------------------------------- */
+
+window,
+.zaziki-root {
+    background-color: @bg_root;
+    color: @text_primary;
+    font-family: "M PLUS 1p", "Noto Sans", sans-serif;
+    font-size: 13px;
+}
+
+.heading-xl {
+    font-family: "M PLUS Rounded 1c", "M PLUS 1p", sans-serif;
+    font-size: 20px;
+    font-weight: 700;
+    letter-spacing: -0.01em;
+    color: @text_primary;
+}
+
+.heading-lg {
+    font-family: "M PLUS Rounded 1c", "M PLUS 1p", sans-serif;
+    font-size: 16px;
+    font-weight: 700;
+    color: @text_primary;
+}
+
+.heading-md {
+    font-family: "M PLUS Rounded 1c", "M PLUS 1p", sans-serif;
+    font-size: 14px;
+    font-weight: 600;
+    color: @text_primary;
+}
+
+.mono {
+    font-family: "JetBrains Mono", monospace;
+    font-size: 12px;
+}
+
+.mono-sm {
+    font-family: "JetBrains Mono", monospace;
+    font-size: 11px;
+    color: @text_secondary;
+}
+
+.text-secondary {
+    color: @text_secondary;
+}
+
+.text-muted {
+    color: @text_muted;
+}
+
+/* ----------------------------------------------------------------------------
+ * Top bar & layout panes
+ * ---------------------------------------------------------------------------- */
+
+.zaziki-topbar {
+    background-color: @bg_surface;
+    border-bottom: 1px solid @border_subtle;
+    padding: 8px 14px;
+}
+
+.zaziki-sidebar {
+    background-color: @bg_surface;
+    border-right: 1px solid @border_subtle;
+}
+
+.zaziki-main {
+    background-color: @bg_root;
+}
+
+.zaziki-card {
+    background-color: @bg_surface;
+    border: 1px solid @border_subtle;
+    border-radius: 8px;
+    padding: 14px;
+}
+
+.zaziki-panel-header {
+    background-color: @bg_surface;
+    border-bottom: 1px solid @border_subtle;
+    padding: 12px 16px;
+}
+
+/* ----------------------------------------------------------------------------
+ * Buttons & interactive controls (fast <= 150ms transitions)
+ * ---------------------------------------------------------------------------- */
+
+button {
+    background-image: none;
+    background-color: @bg_elevated;
+    color: @text_primary;
+    border: 1px solid @border_subtle;
+    border-radius: 6px;
+    padding: 6px 11px;
+    min-height: 28px;
+    box-shadow: none;
+    transition: background-color 120ms ease, border-color 120ms ease, opacity 120ms ease;
+}
+
+button:hover:not(:disabled) {
+    background-color: @bg_hover;
+    border-color: @border_strong;
+}
+
+button:active:not(:disabled) {
+    background-color: @bg_selected;
+}
+
+button:focus-visible {
+    outline: 2px solid @accent_focus;
+    outline-offset: 1px;
+}
+
+button:disabled {
+    opacity: 0.42;
+}
+
+button.primary-action {
+    background-color: @text_primary;
+    color: @bg_root;
+    border-color: @text_primary;
+    font-weight: 600;
+}
+
+button.primary-action:hover:not(:disabled) {
+    background-color: #dce1ea;
+    border-color: #dce1ea;
+}
+
+button.destructive-action {
+    background-color: rgba(201, 93, 99, 0.14);
+    color: @status_error;
+    border-color: rgba(201, 93, 99, 0.35);
+}
+
+button.destructive-action:hover:not(:disabled) {
+    background-color: rgba(201, 93, 99, 0.24);
+    border-color: @status_error;
+}
+
+button.flat-btn {
+    background-color: transparent;
+    border-color: transparent;
+}
+
+button.flat-btn:hover:not(:disabled) {
+    background-color: @bg_hover;
+}
+
+button.tab-btn {
+    background-color: transparent;
+    border-color: transparent;
+    color: @text_secondary;
+    border-radius: 6px;
+    padding: 5px 12px;
+}
+
+button.tab-btn.active-tab {
+    background-color: @bg_elevated;
+    border-color: @border_subtle;
+    color: @text_primary;
+    font-weight: 600;
+}
+
+/* ----------------------------------------------------------------------------
+ * Inputs, textviews, XML editor
+ * ---------------------------------------------------------------------------- */
+
+entry,
+spinbutton,
+dropdown > button {
+    background-image: none;
+    background-color: @bg_elevated;
+    color: @text_primary;
+    border: 1px solid @border_subtle;
+    border-radius: 6px;
+    padding: 5px 9px;
+    min-height: 28px;
+    transition: border-color 120ms ease;
+}
+
+entry:focus-within,
+spinbutton:focus-within {
+    border-color: @accent_focus;
+}
+
+textview.xml-editor,
+textview.xml-editor text {
+    background-color: #08090c;
+    color: @text_primary;
+    font-family: "JetBrains Mono", monospace;
+    font-size: 12px;
+}
+
+/* ----------------------------------------------------------------------------
+ * VM List rows
+ * ---------------------------------------------------------------------------- */
+
+listbox.vm-list {
+    background-color: transparent;
+}
+
+listbox.vm-list > row {
+    padding: 0;
+    margin: 3px 8px;
+    border-radius: 7px;
+    border: 1px solid transparent;
+    transition: background-color 120ms ease, border-color 120ms ease;
+}
+
+listbox.vm-list > row:hover {
+    background-color: @bg_elevated;
+}
+
+listbox.vm-list > row:selected {
+    background-color: @bg_selected;
+    border-color: @border_strong;
+}
+
+.vm-row-inner {
+    padding: 10px 11px;
+}
+
+/* ----------------------------------------------------------------------------
+ * Status pills (icon + word + muted colour)
+ * ---------------------------------------------------------------------------- */
+
+.status-pill {
+    border-radius: 999px;
+    padding: 2px 8px;
+    font-size: 11px;
+    font-weight: 600;
+    border: 1px solid transparent;
+}
+
+.status-pill.state-running {
+    color: @status_running;
+    background-color: rgba(78, 173, 123, 0.12);
+    border-color: rgba(78, 173, 123, 0.28);
+}
+
+.status-pill.state-paused {
+    color: @status_paused;
+    background-color: rgba(201, 154, 75, 0.12);
+    border-color: rgba(201, 154, 75, 0.28);
+}
+
+.status-pill.state-saved {
+    color: @status_saved;
+    background-color: rgba(108, 142, 201, 0.12);
+    border-color: rgba(108, 142, 201, 0.28);
+}
+
+.status-pill.state-stopped {
+    color: @status_stopped;
+    background-color: rgba(114, 123, 138, 0.12);
+    border-color: rgba(114, 123, 138, 0.24);
+}
+
+.status-pill.state-error {
+    color: @status_error;
+    background-color: rgba(201, 93, 99, 0.14);
+    border-color: rgba(201, 93, 99, 0.34);
+}
+
+/* ----------------------------------------------------------------------------
+ * Banners, metric chips, display HUD
+ * ---------------------------------------------------------------------------- */
+
+.info-banner {
+    background-color: @bg_elevated;
+    border: 1px solid @border_subtle;
+    border-radius: 6px;
+    padding: 8px 12px;
+}
+
+.warn-banner {
+    background-color: rgba(201, 154, 75, 0.10);
+    border: 1px solid rgba(201, 154, 75, 0.32);
+    color: @status_paused;
+    border-radius: 6px;
+    padding: 8px 12px;
+}
+
+.error-banner {
+    background-color: rgba(201, 93, 99, 0.12);
+    border: 1px solid rgba(201, 93, 99, 0.36);
+    color: @status_error;
+    border-radius: 6px;
+    padding: 8px 12px;
+}
+
+.metric-chip {
+    background-color: @bg_elevated;
+    border: 1px solid @border_subtle;
+    border-radius: 6px;
+    padding: 8px 10px;
+}
+
+.display-hud {
+    background-color: @bg_surface;
+    border-bottom: 1px solid @border_subtle;
+    padding: 6px 12px;
+}
+
+.display-stage {
+    background-color: #000000;
+}
+
+.code-box {
+    background-color: #08090c;
+    border: 1px solid @border_subtle;
+    border-radius: 6px;
+    padding: 8px 10px;
+    font-family: "JetBrains Mono", monospace;
+    font-size: 12px;
+}
+
+/* ----------------------------------------------------------------------------
+ * Expressive empty-state animation ONLY (respects .reduced-motion)
+ * ---------------------------------------------------------------------------- */
+
+@keyframes zaziki-empty-float {
+    0%   { opacity: 0.55; transform: translateY(0px); }
+    50%  { opacity: 0.95; transform: translateY(-5px); }
+    100% { opacity: 0.55; transform: translateY(0px); }
+}
+
+.empty-state-glyph {
+    color: @text_secondary;
+    animation: zaziki-empty-float 2.8s ease-in-out infinite;
+}
+
+.reduced-motion,
+.reduced-motion * {
+    transition: none;
+    animation: none;
+}
