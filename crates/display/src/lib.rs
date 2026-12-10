@@ -1,12 +1,15 @@
 //! VM display widget crate (`vmui-display`).
 //!
-//! Full QEMU P2P D-Bus (DMABUF + SHM) and VNC fallback display widget is built in Milestone 3.
+//! Primary path: QEMU P2P D-Bus display via `virDomainOpenGraphicsFD` -> Linux
+//! `GdkDmabufTexture` + `GtkGraphicsOffload` (zero-copy).
+//! Fallbacks: D-Bus shared memory (`ScanoutMap`), raw pixel copy, and native RFB 3.8 VNC.
 
-use gtk4::Label;
+pub mod audio;
+pub mod dbus;
+pub mod keymap;
+pub mod paintable;
+pub mod vnc;
+pub mod widget;
 
-/// Placeholder display widget for Milestone 1 before the full display pipeline lands.
-pub fn placeholder_widget(vm_name: &str) -> Label {
-    Label::new(Some(&format!(
-        "Display for '{vm_name}' will attach in Milestone 3."
-    )))
-}
+pub use paintable::ActiveTransport;
+pub use widget::VmDisplayWidget;

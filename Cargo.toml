@@ -15,6 +15,7 @@ license = "MIT"
 
 [workspace.dependencies]
 async-channel = "2.5"
+async-trait = "0.1"
 cpal = "0.18"
 gtk4 = { version = "0.11.5", features = ["v4_14"] }
 libc = "0.2"

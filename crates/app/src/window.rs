@@ -32,6 +32,8 @@ struct AppState {
     active_tab: String,
     rows: HashMap<String, VmRowWidgets>,
     row_order: Vec<String>,
+    active_display: Option<(String, vmui_display::VmDisplayWidget)>,
+    connecting_display_uuid: Option<String>,
 }
 
 impl AppState {
@@ -86,6 +88,8 @@ pub fn build_main_window(app: &Application, uri: String, startup_at: Instant) ->
         active_tab: "screen".to_string(),
         rows: HashMap::new(),
         row_order: Vec::new(),
+        active_display: None,
+        connecting_display_uuid: None,
     }));
 
     let outer = GtkBox::new(Orientation::Vertical, 0);
@@ -388,13 +392,76 @@ pub fn build_main_window(app: &Application, uri: String, startup_at: Instant) ->
         })
     };
 
-    // Helper to refresh the detail header and tab placeholders from AppState.
+    // Toggle chrome-free fullscreen for the embedded VM screen (F11 / Fullscreen button).
+    let toggle_fullscreen: Rc<dyn Fn()> = {
+        let win_weak = window.downgrade();
+        let top_weak = topbar.downgrade();
+        let side_weak = sidebar.downgrade();
+        let hdr_weak = header.downgrade();
+        Rc::new(move || {
+            let Some(win) = win_weak.upgrade() else {
+                return;
+            };
+            let entering = !win.is_fullscreen();
+            if entering {
+                win.fullscreen();
+            } else {
+                win.unfullscreen();
+            }
+            if let Some(t) = top_weak.upgrade() {
+                t.set_visible(!entering);
+            }
+            if let Some(s) = side_weak.upgrade() {
+                s.set_visible(!entering);
+            }
+            if let Some(h) = hdr_weak.upgrade() {
+                h.set_visible(!entering);
+            }
+        })
+    };
+
+    // Helper to refresh the detail header and screen/tab state from AppState.
     let refresh_detail: Rc<dyn Fn()> = {
         let st = Rc::clone(&state);
         let det = Rc::clone(&details);
+        let toggle_fs = Rc::clone(&toggle_fullscreen);
         Rc::new(move || {
-            let st_ref = st.borrow();
-            let Some(vm) = st_ref.selected_vm() else {
+            let (vm_opt, backend_opt, stats_snap, need_connect_uuid, need_disconnect) = {
+                let st_ref = st.borrow();
+                let vm_opt = st_ref.selected_vm().cloned();
+                let backend_opt = st_ref.backend.clone();
+                let stats_snap = vm_opt
+                    .as_ref()
+                    .and_then(|v| st_ref.stats.get(&v.uuid).copied());
+                let active_uuid = st_ref.active_display.as_ref().map(|(u, _)| u.as_str());
+                let connecting_uuid = st_ref.connecting_display_uuid.as_deref();
+
+                match &vm_opt {
+                    Some(vm) if vm.state.is_running() => {
+                        let already = active_uuid == Some(vm.uuid.as_str())
+                            || connecting_uuid == Some(vm.uuid.as_str());
+                        let disconnect =
+                            active_uuid.is_some() && active_uuid != Some(vm.uuid.as_str());
+                        let connect = if !already {
+                            Some(vm.uuid.clone())
+                        } else {
+                            None
+                        };
+                        (vm_opt, backend_opt, stats_snap, connect, disconnect)
+                    }
+                    _ => {
+                        let disconnect = active_uuid.is_some() || connecting_uuid.is_some();
+                        (vm_opt, backend_opt, stats_snap, None, disconnect)
+                    }
+                }
+            };
+
+            let Some(vm) = vm_opt else {
+                if let Some((_, disp)) = st.borrow_mut().active_display.take() {
+                    disp.disconnect();
+                }
+                st.borrow_mut().connecting_display_uuid = None;
+                clear_box(&det.screen_host);
                 det.stack.set_visible_child_name("none");
                 return;
             };
@@ -432,7 +499,7 @@ pub fn build_main_window(app: &Application, uri: String, startup_at: Instant) ->
                 gfx_desc
             ));
 
-            let s = st_ref.stats.get(&vm.uuid).copied().unwrap_or_default();
+            let s = stats_snap.unwrap_or_default();
             if vm.state.is_running() {
                 det.cpu_val.set_text(&format!("{:.1}%", s.cpu_percent));
                 det.ram_val.set_text(&format!(
@@ -507,9 +574,7 @@ pub fn build_main_window(app: &Application, uri: String, startup_at: Instant) ->
             det.delete_btn.set_sensitive(true);
 
             // Fallback / Windows 3D notices
-            while let Some(c) = det.notes_box.first_child() {
-                det.notes_box.remove(&c);
-            }
+            clear_box(&det.notes_box);
             if vm.fallback_notes.is_empty() {
                 det.notes_box.set_visible(false);
             } else {
@@ -523,12 +588,88 @@ pub fn build_main_window(app: &Application, uri: String, startup_at: Instant) ->
                 }
             }
 
-            // Placeholder content inside tabs until Milestones 3, 4, 6 plug in.
-            if det.screen_host.first_child().is_none() {
-                let p = vmui_display::placeholder_widget(&vm.name);
-                p.set_vexpand(true);
-                det.screen_host.append(&p);
+            // Screen lifecycle management
+            if need_disconnect {
+                if let Some((_, disp)) = st.borrow_mut().active_display.take() {
+                    disp.disconnect();
+                }
+                st.borrow_mut().connecting_display_uuid = None;
+                clear_box(&det.screen_host);
             }
+
+            if !vm.state.is_running() {
+                if det.screen_host.first_child().is_none() {
+                    let offline = GtkBox::new(Orientation::Vertical, 10);
+                    offline.set_valign(Align::Center);
+                    offline.set_halign(Align::Center);
+                    offline.set_vexpand(true);
+                    let icon = Image::from_icon_name(vm.state.icon_name());
+                    icon.set_pixel_size(36);
+                    icon.add_css_class("text-muted");
+                    let msg = Label::new(Some(&format!(
+                        "'{}' is {}. Start the VM to view its screen.",
+                        vm.name,
+                        vm.state.label().to_lowercase()
+                    )));
+                    msg.add_css_class("text-secondary");
+                    offline.append(&icon);
+                    offline.append(&msg);
+                    det.screen_host.append(&offline);
+                }
+            } else if let Some(connect_uuid) = need_connect_uuid
+                && let Some(backend) = backend_opt
+            {
+                st.borrow_mut().connecting_display_uuid = Some(connect_uuid.clone());
+                clear_box(&det.screen_host);
+                let loading = Label::new(Some("Opening VM graphics display..."));
+                loading.add_css_class("text-secondary");
+                loading.set_vexpand(true);
+                loading.set_valign(Align::Center);
+                det.screen_host.append(&loading);
+
+                let (tx, rx) = async_channel::bounded(1);
+                let uuid_bg = connect_uuid.clone();
+                std::thread::spawn(move || {
+                    let _ = tx.send_blocking(backend.open_graphics(&uuid_bg));
+                });
+
+                let st_done = Rc::clone(&st);
+                let host_weak = det.screen_host.downgrade();
+                let toggle_fs_cb = Rc::clone(&toggle_fs);
+                glib::spawn_future_local(async move {
+                    let Ok(result) = rx.recv().await else { return };
+                    if st_done.borrow().selected_uuid.as_deref() != Some(connect_uuid.as_str()) {
+                        return;
+                    }
+                    st_done.borrow_mut().connecting_display_uuid = None;
+                    let Some(host) = host_weak.upgrade() else {
+                        return;
+                    };
+                    clear_box(&host);
+
+                    match result {
+                        Ok(stream) => {
+                            let toggle = Rc::clone(&toggle_fs_cb);
+                            let disp =
+                                vmui_display::VmDisplayWidget::connect(stream, move || toggle());
+                            host.append(disp.widget());
+                            st_done.borrow_mut().active_display = Some((connect_uuid, disp));
+                        }
+                        Err(err) => {
+                            let box_err = GtkBox::new(Orientation::Vertical, 8);
+                            box_err.set_valign(Align::Center);
+                            box_err.set_halign(Align::Center);
+                            box_err.set_vexpand(true);
+                            let lbl = Label::new(Some(&format!("Display unavailable: {err}")));
+                            lbl.add_css_class("warn-banner");
+                            lbl.set_wrap(true);
+                            box_err.append(&lbl);
+                            host.append(&box_err);
+                        }
+                    }
+                });
+            }
+
             if det.edit_host.first_child().is_none() {
                 let l = Label::new(Some(
                     "Surgical XML & hardware editor attaches in Milestone 4.",
@@ -826,6 +967,7 @@ pub fn build_main_window(app: &Application, uri: String, startup_at: Instant) ->
         let search_weak = search.downgrade();
         let win_weak = window.downgrade();
         let sw = Rc::clone(&switch_tab);
+        let toggle_fs = Rc::clone(&toggle_fullscreen);
         key_ctrl.connect_key_pressed(move |_, key, _, mods| {
             let ctrl = mods.contains(gdk::ModifierType::CONTROL_MASK);
             let alt = mods.contains(gdk::ModifierType::ALT_MASK);
@@ -853,14 +995,8 @@ pub fn build_main_window(app: &Application, uri: String, startup_at: Instant) ->
                 }
                 return glib::Propagation::Stop;
             }
-            if key == gdk::Key::F11
-                && let Some(w) = win_weak.upgrade()
-            {
-                if w.is_fullscreen() {
-                    w.unfullscreen();
-                } else {
-                    w.fullscreen();
-                }
+            if key == gdk::Key::F11 {
+                toggle_fs();
                 return glib::Propagation::Stop;
             }
             glib::Propagation::Proceed
@@ -958,6 +1094,12 @@ pub fn build_main_window(app: &Application, uri: String, startup_at: Instant) ->
     });
 
     window
+}
+
+fn clear_box(container: &GtkBox) {
+    while let Some(child) = container.first_child() {
+        container.remove(&child);
+    }
 }
 
 fn metric_chip(title: &str) -> (GtkBox, Label) {

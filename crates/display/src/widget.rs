@@ -1,0 +1,542 @@
+//! High-level GTK4 `VmDisplayWidget`: embeds `GtkGraphicsOffload` + `GtkPicture`,
+//! HUD telemetry bar, clear `Right Ctrl` release key, debounced dynamic guest resize,
+//! clipboard sharing, audio mute toggle, and fullscreen toggle.
+
+use std::cell::{Cell, RefCell};
+use std::net::TcpStream;
+use std::rc::Rc;
+use std::time::Duration;
+
+use async_channel::Sender;
+use gtk4::glib::translate::IntoGlib;
+use gtk4::prelude::*;
+use gtk4::{
+    Align, Box as GtkBox, Button, ContentFit, EventControllerKey, EventControllerMotion,
+    EventControllerScroll, EventControllerScrollFlags, GestureClick, GraphicsOffload,
+    GraphicsOffloadEnabled, Label, Orientation, Picture, ToggleButton, gdk, glib,
+};
+use qemu_display::MouseButton;
+use vmui_core::GraphicsStream;
+
+use crate::audio::AudioControl;
+use crate::dbus::{
+    DisplayEvent, InputCmd, log_disconnect, open_address_connection, open_p2p_connection,
+    run_dbus_session,
+};
+use crate::keymap::{GTK_KEYCODE_RIGHT_CTRL, gtk_keycode_to_qnum};
+use crate::paintable::VmPaintable;
+use crate::vnc::{VncTransport, spawn_vnc_session};
+
+/// Embeddable VM display widget combining HUD controls and zero-copy `GtkGraphicsOffload`.
+pub struct VmDisplayWidget {
+    root: GtkBox,
+    input_tx: RefCell<Option<Sender<InputCmd>>>,
+    alive: Rc<Cell<bool>>,
+}
+
+impl VmDisplayWidget {
+    pub fn connect(stream: GraphicsStream, on_toggle_fullscreen: impl Fn() + 'static) -> Self {
+        let root = GtkBox::new(Orientation::Vertical, 0);
+        root.set_hexpand(true);
+        root.set_vexpand(true);
+
+        let display = gdk::Display::default().expect("GdkDisplay must exist");
+        let paintable = VmPaintable::new(display.clone());
+        let audio_ctrl = AudioControl::new();
+        let captured = Rc::new(Cell::new(false));
+        let auto_resize = Rc::new(Cell::new(true));
+        let alive = Rc::new(Cell::new(true));
+
+        // ---------------------------------------------------------------------
+        // Display HUD bar
+        // ---------------------------------------------------------------------
+        let hud = GtkBox::new(Orientation::Horizontal, 8);
+        hud.add_css_class("display-hud");
+
+        let transport_lbl = Label::new(Some("Connecting..."));
+        transport_lbl.add_css_class("mono-sm");
+        transport_lbl.set_halign(Align::Start);
+        hud.append(&transport_lbl);
+
+        let capture_lbl = Label::new(Some(
+            "Click screen to capture keyboard (Right Ctrl releases)",
+        ));
+        capture_lbl.add_css_class("text-secondary");
+        capture_lbl.set_hexpand(true);
+        capture_lbl.set_halign(Align::Center);
+        hud.append(&capture_lbl);
+
+        let resize_toggle = ToggleButton::with_label("Auto-resize");
+        resize_toggle.set_active(true);
+        {
+            let ar = Rc::clone(&auto_resize);
+            resize_toggle.connect_toggled(move |b| ar.set(b.is_active()));
+        }
+        hud.append(&resize_toggle);
+
+        let mute_toggle = ToggleButton::with_label("Sound");
+        mute_toggle.set_active(true);
+        {
+            let ac = audio_ctrl.clone();
+            mute_toggle.connect_toggled(move |b| {
+                let muted = !b.is_active();
+                ac.set_muted(muted);
+                b.set_label(if muted { "Muted" } else { "Sound" });
+            });
+        }
+        hud.append(&mute_toggle);
+
+        let cad_btn = Button::with_label("Ctrl+Alt+Del");
+        hud.append(&cad_btn);
+
+        let fs_btn = Button::with_label("Fullscreen (F11)");
+        fs_btn.connect_clicked(move |_| on_toggle_fullscreen());
+        hud.append(&fs_btn);
+
+        root.append(&hud);
+
+        // Loud DMABUF error banner (hidden unless DMABUF build fails)
+        let err_banner = Label::new(None);
+        err_banner.add_css_class("error-banner");
+        err_banner.set_margin_top(6);
+        err_banner.set_margin_start(10);
+        err_banner.set_margin_end(10);
+        err_banner.set_wrap(true);
+        err_banner.set_halign(Align::Start);
+        err_banner.set_visible(false);
+        root.append(&err_banner);
+
+        // ---------------------------------------------------------------------
+        // Zero-copy display stage: GtkGraphicsOffload -> GtkPicture -> VmPaintable
+        // ---------------------------------------------------------------------
+        let picture = Picture::builder()
+            .paintable(&paintable)
+            .content_fit(ContentFit::Contain)
+            .can_shrink(true)
+            .focusable(true)
+            .hexpand(true)
+            .vexpand(true)
+            .build();
+
+        let offload = GraphicsOffload::builder()
+            .child(&picture)
+            .enabled(GraphicsOffloadEnabled::Enabled)
+            .build();
+        offload.add_css_class("display-stage");
+        offload.set_hexpand(true);
+        offload.set_vexpand(true);
+        root.append(&offload);
+
+        let (input_tx, input_rx) = async_channel::unbounded::<InputCmd>();
+        let (event_tx, event_rx) = async_channel::bounded::<DisplayEvent>(64);
+
+        // Ctrl+Alt+Del button
+        {
+            let tx = input_tx.clone();
+            cad_btn.connect_clicked(move |_| {
+                let _ = tx.try_send(InputCmd::SendCtrlAltDel);
+            });
+        }
+
+        // Capture indicator helper
+        let set_captured: Rc<dyn Fn(bool)> = {
+            let cap = Rc::clone(&captured);
+            let lbl_weak = capture_lbl.downgrade();
+            Rc::new(move |on: bool| {
+                cap.set(on);
+                if let Some(lbl) = lbl_weak.upgrade() {
+                    if on {
+                        lbl.set_text(
+                            "Input captured — Press Right Ctrl to release mouse & keyboard",
+                        );
+                    } else {
+                        lbl.set_text("Click screen to capture keyboard (Right Ctrl releases)");
+                    }
+                }
+            })
+        };
+
+        // Keyboard input: physical QNUM scancodes for German ISO / AltGr + Right Ctrl release.
+        let key_ctrl = EventControllerKey::new();
+        {
+            let tx = input_tx.clone();
+            let cap = Rc::clone(&captured);
+            let set_cap = Rc::clone(&set_captured);
+            let root_weak = root.downgrade();
+            key_ctrl.connect_key_pressed(move |_, keyval, keycode, _| {
+                if !cap.get() {
+                    return glib::Propagation::Proceed;
+                }
+                if keyval == gdk::Key::Control_R || keycode == GTK_KEYCODE_RIGHT_CTRL {
+                    set_cap(false);
+                    // Move focus off the VM display back to the HUD bar so host shortcuts work.
+                    if let Some(r) = root_weak.upgrade()
+                        && let Some(win) = r.root().and_then(|x| x.downcast::<gtk4::Window>().ok())
+                    {
+                        gtk4::prelude::GtkWindowExt::set_focus(&win, gtk4::Widget::NONE);
+                    }
+                    return glib::Propagation::Stop;
+                }
+
+                let qnum = gtk_keycode_to_qnum(keycode).unwrap_or(0);
+                let keysym = keyval.into_glib();
+                if qnum != 0 || keysym != 0 {
+                    let _ = tx.try_send(InputCmd::KeyPress { qnum, keysym });
+                    return glib::Propagation::Stop;
+                }
+                glib::Propagation::Proceed
+            });
+        }
+        {
+            let tx = input_tx.clone();
+            let cap = Rc::clone(&captured);
+            key_ctrl.connect_key_released(move |_, keyval, keycode, _| {
+                if !cap.get() {
+                    return;
+                }
+                if keyval == gdk::Key::Control_R || keycode == GTK_KEYCODE_RIGHT_CTRL {
+                    return;
+                }
+                let qnum = gtk_keycode_to_qnum(keycode).unwrap_or(0);
+                let keysym = keyval.into_glib();
+                if qnum != 0 || keysym != 0 {
+                    let _ = tx.try_send(InputCmd::KeyRelease { qnum, keysym });
+                }
+            });
+        }
+        picture.add_controller(key_ctrl);
+
+        // Mouse motion
+        let motion_ctrl = EventControllerMotion::new();
+        {
+            let tx = input_tx.clone();
+            let pic_weak = picture.downgrade();
+            let paint_clone = paintable.clone();
+            let last_pos: RefCell<Option<(f64, f64)>> = RefCell::new(None);
+            motion_ctrl.connect_motion(move |_, x, y| {
+                let (dx, dy) = match *last_pos.borrow() {
+                    Some((lx, ly)) => ((x - lx).round() as i32, (y - ly).round() as i32),
+                    None => (0, 0),
+                };
+                *last_pos.borrow_mut() = Some((x, y));
+
+                let Some(pic) = pic_weak.upgrade() else {
+                    return;
+                };
+                let (gw, gh) = paint_clone.guest_size();
+                if let Some((gx, gy)) = widget_to_guest_coords(
+                    x,
+                    y,
+                    f64::from(pic.width()),
+                    f64::from(pic.height()),
+                    gw,
+                    gh,
+                ) {
+                    let _ = tx.try_send(InputCmd::MouseMove { gx, gy, dx, dy });
+                }
+            });
+        }
+        picture.add_controller(motion_ctrl);
+
+        // Mouse clicks (button 0 = all buttons) + capture on click
+        let click_ctrl = GestureClick::new();
+        click_ctrl.set_button(0);
+        {
+            let tx = input_tx.clone();
+            let pic_weak = picture.downgrade();
+            let set_cap = Rc::clone(&set_captured);
+            click_ctrl.connect_pressed(move |gesture, _, _, _| {
+                if let Some(pic) = pic_weak.upgrade() {
+                    let _ = pic.grab_focus();
+                }
+                set_cap(true);
+                if let Some(btn) = gtk_button_to_qemu(gesture.current_button()) {
+                    let _ = tx.try_send(InputCmd::MousePress(btn));
+                }
+            });
+        }
+        {
+            let tx = input_tx.clone();
+            click_ctrl.connect_released(move |gesture, _, _, _| {
+                if let Some(btn) = gtk_button_to_qemu(gesture.current_button()) {
+                    let _ = tx.try_send(InputCmd::MouseRelease(btn));
+                }
+            });
+        }
+        picture.add_controller(click_ctrl);
+
+        // Scroll wheel
+        let scroll_ctrl = EventControllerScroll::new(
+            EventControllerScrollFlags::VERTICAL | EventControllerScrollFlags::DISCRETE,
+        );
+        {
+            let tx = input_tx.clone();
+            scroll_ctrl.connect_scroll(move |_, _, dy| {
+                if dy < 0.0 {
+                    let _ = tx.try_send(InputCmd::MouseWheel(MouseButton::WheelUp));
+                    glib::Propagation::Stop
+                } else if dy > 0.0 {
+                    let _ = tx.try_send(InputCmd::MouseWheel(MouseButton::WheelDown));
+                    glib::Propagation::Stop
+                } else {
+                    glib::Propagation::Proceed
+                }
+            });
+        }
+        picture.add_controller(scroll_ctrl);
+
+        // Host clipboard -> guest sync
+        let host_clipboard = display.clipboard();
+        let last_guest_clip = Rc::new(RefCell::new(String::new()));
+        {
+            let tx = input_tx.clone();
+            let last_gc = Rc::clone(&last_guest_clip);
+            let alive_cb = Rc::clone(&alive);
+            host_clipboard.connect_changed(move |cb| {
+                if !alive_cb.get() {
+                    return;
+                }
+                let tx = tx.clone();
+                let last_gc = Rc::clone(&last_gc);
+                cb.read_text_async(gtk4::gio::Cancellable::NONE, move |res| {
+                    if let Ok(Some(text)) = res {
+                        let s = text.to_string();
+                        if *last_gc.borrow() != s {
+                            let _ = tx.try_send(InputCmd::HostClipboardChanged(s));
+                        }
+                    }
+                });
+            });
+        }
+
+        // 1 Hz telemetry + debounced dynamic guest resize timer
+        {
+            let paint_clone = paintable.clone();
+            let lbl_weak = transport_lbl.downgrade();
+            let err_weak = err_banner.downgrade();
+            let pic_weak = picture.downgrade();
+            let tx = input_tx.clone();
+            let ar = Rc::clone(&auto_resize);
+            let alive_t = Rc::clone(&alive);
+            let last_sent_size = Cell::new((0u32, 0u32));
+
+            glib::timeout_add_local(Duration::from_millis(500), move || {
+                if !alive_t.get() {
+                    return glib::ControlFlow::Break;
+                }
+                let (transport, gw, gh, frames_half_sec) = paint_clone.take_telemetry();
+                let fps = frames_half_sec * 2;
+                if let Some(lbl) = lbl_weak.upgrade() {
+                    lbl.set_text(&format!(
+                        "{}  ·  {}×{}  ·  {} FPS",
+                        transport.short_label(),
+                        gw,
+                        gh,
+                        fps
+                    ));
+                }
+                if let Some(eb) = err_weak.upgrade() {
+                    if transport.is_error() {
+                        eb.set_text(&transport.short_label());
+                        eb.set_visible(true);
+                    } else {
+                        eb.set_visible(false);
+                    }
+                }
+
+                // Dynamic guest resize when Auto-resize is active and widget dimensions stabilized.
+                if ar.get()
+                    && let Some(pic) = pic_weak.upgrade()
+                {
+                    let scale = pic.scale_factor().max(1) as u32;
+                    let w = (pic.width().max(0) as u32) * scale;
+                    let h = (pic.height().max(0) as u32) * scale;
+                    if w >= 320 && h >= 240 && (w, h) != last_sent_size.get() && (w, h) != (gw, gh)
+                    {
+                        last_sent_size.set((w, h));
+                        let _ = tx.try_send(InputCmd::ResizeGuest {
+                            width: w,
+                            height: h,
+                        });
+                    }
+                }
+
+                glib::ControlFlow::Continue
+            });
+        }
+
+        // Launch transport backend (D-Bus P2P / D-Bus Address / VNC FD / VNC TCP)
+        match stream {
+            GraphicsStream::DbusP2p { stream } => {
+                let ev_tx = event_tx.clone();
+                let ac = audio_ctrl;
+                glib::spawn_future_local(async move {
+                    match open_p2p_connection(stream).await {
+                        Ok(conn) => {
+                            if let Err(err) =
+                                run_dbus_session(conn, ev_tx.clone(), input_rx, ac).await
+                            {
+                                log_disconnect(&err);
+                                let _ = ev_tx.send(DisplayEvent::Disconnected(Some(err))).await;
+                            }
+                        }
+                        Err(err) => {
+                            log_disconnect(&err);
+                            let _ = ev_tx.send(DisplayEvent::Disconnected(Some(err))).await;
+                        }
+                    }
+                });
+            }
+            GraphicsStream::DbusAddress { address } => {
+                let ev_tx = event_tx.clone();
+                let ac = audio_ctrl;
+                glib::spawn_future_local(async move {
+                    match open_address_connection(&address).await {
+                        Ok(conn) => {
+                            if let Err(err) =
+                                run_dbus_session(conn, ev_tx.clone(), input_rx, ac).await
+                            {
+                                log_disconnect(&err);
+                                let _ = ev_tx.send(DisplayEvent::Disconnected(Some(err))).await;
+                            }
+                        }
+                        Err(err) => {
+                            log_disconnect(&err);
+                            let _ = ev_tx.send(DisplayEvent::Disconnected(Some(err))).await;
+                        }
+                    }
+                });
+            }
+            GraphicsStream::VncFd { stream } => {
+                spawn_vnc_session(VncTransport::Unix(stream), event_tx, input_rx);
+            }
+            GraphicsStream::VncTcp { host, port } => {
+                let ev_tx = event_tx.clone();
+                let _ = std::thread::Builder::new()
+                    .name("vmui-vnc-connect".into())
+                    .spawn(move || match TcpStream::connect((host.as_str(), port)) {
+                        Ok(tcp) => spawn_vnc_session(VncTransport::Tcp(tcp), ev_tx, input_rx),
+                        Err(e) => {
+                            let _ = ev_tx.send_blocking(DisplayEvent::Disconnected(Some(format!(
+                                "VNC TCP {host}:{port} connect failed: {e}"
+                            ))));
+                        }
+                    });
+            }
+        }
+
+        // Apply incoming frames & guest clipboard onto the GTK main thread
+        {
+            let paint_clone = paintable;
+            let err_weak = err_banner.downgrade();
+            let cb_host = display.clipboard();
+            let last_gc = last_guest_clip;
+            let alive_ev = Rc::clone(&alive);
+            glib::spawn_future_local(async move {
+                while let Ok(ev) = event_rx.recv().await {
+                    if !alive_ev.get() {
+                        break;
+                    }
+                    match ev {
+                        DisplayEvent::ScanoutDmabuf(s) => paint_clone.set_dmabuf_scanout(s),
+                        DisplayEvent::UpdateDmabuf(d) => paint_clone.update_dmabuf(d),
+                        DisplayEvent::ScanoutMap(s) => paint_clone.set_shm_scanout(s),
+                        DisplayEvent::UpdateMap(d) => paint_clone.update_shm(d),
+                        DisplayEvent::ScanoutCopy(s) => paint_clone.set_copy_scanout(s),
+                        DisplayEvent::UpdateCopy(u) => paint_clone.update_copy(u),
+                        DisplayEvent::GuestClipboardText(text) => {
+                            *last_gc.borrow_mut() = text.clone();
+                            cb_host.set_text(&text);
+                        }
+                        DisplayEvent::Disable => paint_clone.disable(),
+                        DisplayEvent::Disconnected(reason) => {
+                            paint_clone.set_disconnected();
+                            if let (Some(msg), Some(eb)) = (reason, err_weak.upgrade()) {
+                                eb.set_text(&msg);
+                                eb.set_visible(true);
+                            }
+                            break;
+                        }
+                    }
+                }
+            });
+        }
+
+        Self {
+            root,
+            input_tx: RefCell::new(Some(input_tx)),
+            alive,
+        }
+    }
+
+    pub fn widget(&self) -> &GtkBox {
+        &self.root
+    }
+
+    /// Close the active display session cleanly (drops D-Bus/VNC connections and audio).
+    pub fn disconnect(&self) {
+        self.alive.set(false);
+        self.input_tx.borrow_mut().take();
+    }
+}
+
+impl Drop for VmDisplayWidget {
+    fn drop(&mut self) {
+        self.disconnect();
+    }
+}
+
+fn gtk_button_to_qemu(button: u32) -> Option<MouseButton> {
+    match button {
+        1 => Some(MouseButton::Left),
+        2 => Some(MouseButton::Middle),
+        3 => Some(MouseButton::Right),
+        8 => Some(MouseButton::Side),
+        9 => Some(MouseButton::Extra),
+        _ => None,
+    }
+}
+
+/// Map a pointer position inside a `ContentFit::Contain` `Picture` into guest pixel coords.
+pub fn widget_to_guest_coords(
+    wx: f64,
+    wy: f64,
+    widget_w: f64,
+    widget_h: f64,
+    guest_w: u32,
+    guest_h: u32,
+) -> Option<(u32, u32)> {
+    if widget_w <= 0.0 || widget_h <= 0.0 || guest_w == 0 || guest_h == 0 {
+        return None;
+    }
+    let gw = f64::from(guest_w);
+    let gh = f64::from(guest_h);
+    let scale = (widget_w / gw).min(widget_h / gh);
+    let rendered_w = gw * scale;
+    let rendered_h = gh * scale;
+    let offset_x = (widget_w - rendered_w) * 0.5;
+    let offset_y = (widget_h - rendered_h) * 0.5;
+
+    let gx = ((wx - offset_x) / scale).clamp(0.0, gw - 1.0) as u32;
+    let gy = ((wy - offset_y) / scale).clamp(0.0, gh - 1.0) as u32;
+    Some((gx, gy))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::widget_to_guest_coords;
+
+    #[test]
+    fn letterboxed_pointer_mapping() {
+        // 1920x1080 guest inside 1920x1200 widget => vertical offset 60px each side, scale 1.0
+        assert_eq!(
+            widget_to_guest_coords(960.0, 600.0, 1920.0, 1200.0, 1920, 1080),
+            Some((960, 540))
+        );
+        // Top letterbox bar clamps to y = 0
+        assert_eq!(
+            widget_to_guest_coords(100.0, 10.0, 1920.0, 1200.0, 1920, 1080),
+            Some((100, 0))
+        );
+    }
+}

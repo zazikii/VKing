@@ -8,6 +8,7 @@ description = "GTK4 VM display widget (QEMU P2P D-Bus DMABUF/SHM + VNC fallback)
 
 [dependencies]
 async-channel.workspace = true
+async-trait.workspace = true
 cpal.workspace = true
 gtk4.workspace = true
 libc.workspace = true
