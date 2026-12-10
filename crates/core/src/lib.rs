@@ -4,6 +4,7 @@ pub mod backend;
 pub mod error;
 pub mod libvirt;
 pub mod model;
+pub mod xml_patch;
 
 /// Working application name kept in a single constant so renaming touches one place.
 pub const APP_NAME: &str = "vmui";

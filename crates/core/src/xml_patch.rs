@@ -1,0 +1,813 @@
+//! Span-based surgical XML editor for libvirt domain XML.
+//!
+//! Only the exact byte ranges of edited elements are spliced in the original XML
+//! document. All untouched elements, XML comments, `xmlns:qemu` namespaces,
+//! `<qemu:override>` blocks, `<metadata>` (e.g. `virt-manager` / `libosinfo`),
+//! and PCI addresses are preserved byte-for-byte.
+
+use std::ops::Range;
+
+use crate::error::{CoreError, CoreResult};
+use crate::libvirt::parse::xml_escape;
+use crate::model::{DiskDevice, NetworkDevice, SharedFolder, UsbHostDevice, VmConfig};
+
+/// Check XML well-formedness and ensure the root element is `<domain>`.
+pub fn validate_xml_syntax(xml: &str) -> CoreResult<()> {
+    let doc = roxmltree::Document::parse(xml)
+        .map_err(|e| CoreError::Validation(format!("XML syntax error: {e}")))?;
+    if !doc.root_element().has_tag_name("domain") {
+        return Err(CoreError::Validation(
+            "root XML element must be <domain>".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Parse editable fields out of existing libvirt domain XML without modifying it.
+pub fn parse_vm_config(uuid: &str, raw_xml: &str) -> CoreResult<VmConfig> {
+    let doc = roxmltree::Document::parse(raw_xml)
+        .map_err(|e| CoreError::Xml(format!("failed to parse domain XML: {e}")))?;
+    let root = doc.root_element();
+
+    let name = root
+        .children()
+        .find(|n| n.has_tag_name("name"))
+        .and_then(|n| n.text())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+
+    let vcpus = root
+        .children()
+        .find(|n| n.has_tag_name("vcpu"))
+        .and_then(|n| n.text())
+        .and_then(|t| t.trim().parse::<u32>().ok())
+        .unwrap_or(1);
+
+    let memory_mib = root
+        .children()
+        .find(|n| n.has_tag_name("memory"))
+        .map(parse_memory_node_mib)
+        .unwrap_or(1024);
+
+    let cpu_mode = root
+        .children()
+        .find(|n| n.has_tag_name("cpu"))
+        .and_then(|n| n.attribute("mode"))
+        .map(str::to_string);
+
+    let has_memfd_shared = root
+        .children()
+        .find(|n| n.has_tag_name("memoryBacking"))
+        .map(|mb| {
+            let memfd = mb
+                .children()
+                .any(|c| c.has_tag_name("source") && c.attribute("type") == Some("memfd"));
+            let shared = mb
+                .children()
+                .any(|c| c.has_tag_name("access") && c.attribute("mode") == Some("shared"));
+            memfd && shared
+        })
+        .unwrap_or(false);
+
+    let mut boot_order: Vec<String> = Vec::new();
+    if let Some(os) = root.children().find(|n| n.has_tag_name("os")) {
+        for boot in os.children().filter(|n| n.has_tag_name("boot")) {
+            if let Some(dev) = boot.attribute("dev") {
+                boot_order.push(dev.to_string());
+            }
+        }
+    }
+
+    let mut disks = Vec::new();
+    let mut networks = Vec::new();
+    let mut usb_devices = Vec::new();
+    let mut shared_folders = Vec::new();
+
+    if let Some(devices) = root.children().find(|n| n.has_tag_name("devices")) {
+        for child in devices.children().filter(|n| n.is_element()) {
+            match child.tag_name().name() {
+                "disk" => {
+                    let device = child.attribute("device").unwrap_or("disk").to_string();
+                    let driver = child.children().find(|n| n.has_tag_name("driver"));
+                    let source = child.children().find(|n| n.has_tag_name("source"));
+                    let target = child.children().find(|n| n.has_tag_name("target"));
+                    let boot = child
+                        .children()
+                        .find(|n| n.has_tag_name("boot"))
+                        .and_then(|b| b.attribute("order"))
+                        .and_then(|o| o.parse::<u32>().ok());
+                    let readonly = child.children().any(|n| n.has_tag_name("readonly"));
+
+                    disks.push(DiskDevice {
+                        device,
+                        target_dev: target
+                            .and_then(|t| t.attribute("dev"))
+                            .unwrap_or("vda")
+                            .to_string(),
+                        bus: target
+                            .and_then(|t| t.attribute("bus"))
+                            .unwrap_or("virtio")
+                            .to_string(),
+                        source_path: source
+                            .and_then(|s| s.attribute("file").or_else(|| s.attribute("dev")))
+                            .map(str::to_string),
+                        format: driver.and_then(|d| d.attribute("type")).map(str::to_string),
+                        cache: driver
+                            .and_then(|d| d.attribute("cache"))
+                            .map(str::to_string),
+                        io: driver.and_then(|d| d.attribute("io")).map(str::to_string),
+                        discard: driver
+                            .and_then(|d| d.attribute("discard"))
+                            .map(str::to_string),
+                        readonly,
+                        boot_order: boot,
+                    });
+                }
+                "interface" => {
+                    let iface_type = child.attribute("type").unwrap_or("network").to_string();
+                    let source = child
+                        .children()
+                        .find(|n| n.has_tag_name("source"))
+                        .and_then(|s| {
+                            s.attribute("network")
+                                .or_else(|| s.attribute("bridge"))
+                                .or_else(|| s.attribute("dev"))
+                        })
+                        .unwrap_or("default")
+                        .to_string();
+                    let model = child
+                        .children()
+                        .find(|n| n.has_tag_name("model"))
+                        .and_then(|m| m.attribute("type"))
+                        .unwrap_or("virtio")
+                        .to_string();
+                    let mac = child
+                        .children()
+                        .find(|n| n.has_tag_name("mac"))
+                        .and_then(|m| m.attribute("address"))
+                        .map(str::to_string);
+                    let queues = child
+                        .children()
+                        .find(|n| n.has_tag_name("driver"))
+                        .and_then(|d| d.attribute("queues"))
+                        .and_then(|q| q.parse::<u32>().ok());
+                    networks.push(NetworkDevice {
+                        interface_type: iface_type,
+                        source,
+                        model,
+                        mac,
+                        queues,
+                    });
+                }
+                "hostdev" if child.attribute("type") == Some("usb") => {
+                    if let Some(src) = child.children().find(|n| n.has_tag_name("source")) {
+                        let vid = src
+                            .children()
+                            .find(|n| n.has_tag_name("vendor"))
+                            .and_then(|v| v.attribute("id"));
+                        let pid = src
+                            .children()
+                            .find(|n| n.has_tag_name("product"))
+                            .and_then(|p| p.attribute("id"));
+                        if let (Some(vid), Some(pid)) = (vid, pid) {
+                            usb_devices.push(UsbHostDevice {
+                                vendor_id: vid.to_string(),
+                                product_id: pid.to_string(),
+                                description: format!("USB {vid}:{pid}"),
+                                attached: true,
+                            });
+                        }
+                    }
+                }
+                "filesystem" => {
+                    let src = child
+                        .children()
+                        .find(|n| n.has_tag_name("source"))
+                        .and_then(|s| s.attribute("dir"))
+                        .unwrap_or("")
+                        .to_string();
+                    let target = child
+                        .children()
+                        .find(|n| n.has_tag_name("target"))
+                        .and_then(|t| t.attribute("dir"))
+                        .unwrap_or("")
+                        .to_string();
+                    let driver = child
+                        .children()
+                        .find(|n| n.has_tag_name("driver"))
+                        .and_then(|d| d.attribute("type"))
+                        .unwrap_or("virtiofs")
+                        .to_string();
+                    if !src.is_empty() || !target.is_empty() {
+                        shared_folders.push(SharedFolder {
+                            source_dir: src,
+                            target_tag: target,
+                            driver,
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    if boot_order.is_empty() {
+        boot_order = vec!["hd".into(), "cdrom".into(), "network".into()];
+    }
+
+    Ok(VmConfig {
+        uuid: uuid.to_string(),
+        name,
+        vcpus,
+        memory_mib,
+        cpu_mode,
+        boot_order,
+        disks,
+        networks,
+        usb_devices,
+        shared_folders,
+        has_memfd_shared,
+        raw_xml: raw_xml.to_string(),
+    })
+}
+
+fn parse_memory_node_mib(node: roxmltree::Node<'_, '_>) -> u64 {
+    let val = node
+        .text()
+        .and_then(|t| t.trim().parse::<u64>().ok())
+        .unwrap_or(1_048_576);
+    match node.attribute("unit").unwrap_or("KiB") {
+        "b" | "bytes" => val / (1024 * 1024),
+        "KB" => val / 1000,
+        "k" | "KiB" => val / 1024,
+        "M" | "MiB" | "MB" => val,
+        "G" | "GiB" | "GB" => val * 1024,
+        _ => val / 1024,
+    }
+}
+
+/// Apply multiple non-overlapping byte-range edits in reverse offset order.
+fn apply_splices(xml: &str, mut edits: Vec<(Range<usize>, String)>) -> String {
+    edits.sort_by_key(|b| std::cmp::Reverse(b.0.start));
+    let mut out = xml.to_string();
+    for (range, replacement) in edits {
+        out.replace_range(range, &replacement);
+    }
+    out
+}
+
+/// Surgically update `<vcpu>` (and reconcile `<cpu><topology>` if it would conflict with `vcpus`).
+pub fn patch_vcpus(xml: &str, vcpus: u32) -> CoreResult<String> {
+    let vcpus = vcpus.max(1);
+    let doc =
+        roxmltree::Document::parse(xml).map_err(|e| CoreError::Xml(format!("invalid XML: {e}")))?;
+    let root = doc.root_element();
+    let mut edits = Vec::new();
+
+    if let Some(vcpu_node) = root.children().find(|n| n.has_tag_name("vcpu")) {
+        let mut attrs = String::new();
+        for attr in vcpu_node.attributes() {
+            if attr.name() == "current" {
+                continue;
+            }
+            attrs.push_str(&format!(" {}='{}'", attr.name(), xml_escape(attr.value())));
+        }
+        edits.push((vcpu_node.range(), format!("<vcpu{attrs}>{vcpus}</vcpu>")));
+    } else if let Some(pos) = root.range().end.checked_sub("</domain>".len()) {
+        edits.push((
+            pos..pos,
+            format!("  <vcpu placement='static'>{vcpus}</vcpu>\n"),
+        ));
+    }
+
+    // If `<cpu><topology .../>` exists and doesn't multiply to `vcpus`, update cores to match.
+    if let Some(cpu) = root.children().find(|n| n.has_tag_name("cpu"))
+        && let Some(topo) = cpu.children().find(|n| n.has_tag_name("topology"))
+    {
+        let sockets: u32 = topo
+            .attribute("sockets")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(1);
+        let dies: u32 = topo
+            .attribute("dies")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(1);
+        let cores: u32 = topo
+            .attribute("cores")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(1);
+        let threads: u32 = topo
+            .attribute("threads")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(1);
+        if sockets * dies * cores * threads != vcpus {
+            edits.push((
+                topo.range(),
+                format!("<topology sockets='1' dies='1' cores='{vcpus}' threads='1'/>"),
+            ));
+        }
+    }
+
+    Ok(apply_splices(xml, edits))
+}
+
+/// Surgically update `<memory>` and `<currentMemory>` to `memory_mib` MiB.
+pub fn patch_memory_mib(xml: &str, memory_mib: u64) -> CoreResult<String> {
+    let memory_mib = memory_mib.max(256);
+    let kib = memory_mib * 1024;
+    let doc =
+        roxmltree::Document::parse(xml).map_err(|e| CoreError::Xml(format!("invalid XML: {e}")))?;
+    let root = doc.root_element();
+    let mut edits = Vec::new();
+
+    if let Some(mem) = root.children().find(|n| n.has_tag_name("memory")) {
+        edits.push((mem.range(), format!("<memory unit='KiB'>{kib}</memory>")));
+    } else if let Some(pos) = root.range().end.checked_sub("</domain>".len()) {
+        edits.push((pos..pos, format!("  <memory unit='KiB'>{kib}</memory>\n")));
+    }
+
+    if let Some(cur) = root.children().find(|n| n.has_tag_name("currentMemory")) {
+        edits.push((
+            cur.range(),
+            format!("<currentMemory unit='KiB'>{kib}</currentMemory>"),
+        ));
+    }
+
+    Ok(apply_splices(xml, edits))
+}
+
+/// Surgically update boot order (`<os><boot dev='...'/></os>`), removing conflicting
+/// per-device `<boot order='...'/>` tags if present.
+pub fn patch_boot_order(xml: &str, order: &[String]) -> CoreResult<String> {
+    let doc =
+        roxmltree::Document::parse(xml).map_err(|e| CoreError::Xml(format!("invalid XML: {e}")))?;
+    let root = doc.root_element();
+    let os = root
+        .children()
+        .find(|n| n.has_tag_name("os"))
+        .ok_or_else(|| CoreError::Xml("missing <os> element".into()))?;
+
+    let mut edits = Vec::new();
+
+    // Remove existing <boot dev='...'/> elements inside <os>.
+    for boot in os.children().filter(|n| n.has_tag_name("boot")) {
+        edits.push((expand_line_range(xml, boot.range()), String::new()));
+    }
+
+    // Remove conflicting per-device <boot order='...'/> inside <devices>.
+    if let Some(devices) = root.children().find(|n| n.has_tag_name("devices")) {
+        for desc in devices.descendants().filter(|n| n.has_tag_name("boot")) {
+            edits.push((expand_line_range(xml, desc.range()), String::new()));
+        }
+    }
+
+    // Insert the new <boot dev='...'/> list right before </os>.
+    let os_slice = &xml[os.range()];
+    let close_rel = os_slice
+        .rfind("</os>")
+        .ok_or_else(|| CoreError::Xml("malformed <os> closing tag".into()))?;
+    let insert_at = os.range().start + close_rel;
+
+    let mut block = String::new();
+    for dev in order {
+        block.push_str(&format!("    <boot dev='{}'/>\n", xml_escape(dev)));
+    }
+    edits.push((insert_at..insert_at, block));
+
+    Ok(apply_splices(xml, edits))
+}
+
+/// Mount or eject an ISO image on an existing CD-ROM `<disk>` identified by `target_dev`.
+pub fn patch_cdrom_iso(xml: &str, target_dev: &str, iso_path: Option<&str>) -> CoreResult<String> {
+    let doc =
+        roxmltree::Document::parse(xml).map_err(|e| CoreError::Xml(format!("invalid XML: {e}")))?;
+    let devices = doc
+        .root_element()
+        .children()
+        .find(|n| n.has_tag_name("devices"))
+        .ok_or_else(|| CoreError::Xml("missing <devices> element".into()))?;
+
+    let disk = devices
+        .children()
+        .find(|n| {
+            n.has_tag_name("disk")
+                && n.children()
+                    .find(|c| c.has_tag_name("target"))
+                    .and_then(|t| t.attribute("dev"))
+                    == Some(target_dev)
+        })
+        .ok_or_else(|| CoreError::Xml(format!("disk '{target_dev}' not found")))?;
+
+    if let Some(source) = disk.children().find(|n| n.has_tag_name("source")) {
+        let replacement = match iso_path {
+            Some(path) => format!("<source file='{}'/>", xml_escape(path)),
+            None => String::new(),
+        };
+        Ok(apply_splices(xml, vec![(source.range(), replacement)]))
+    } else if let Some(path) = iso_path {
+        let disk_slice = &xml[disk.range()];
+        let close_rel = disk_slice
+            .rfind("</disk>")
+            .ok_or_else(|| CoreError::Xml("malformed <disk>".into()))?;
+        let insert_at = disk.range().start + close_rel;
+        let snippet = format!("      <source file='{}'/>\n    ", xml_escape(path));
+        Ok(apply_splices(xml, vec![(insert_at..insert_at, snippet)]))
+    } else {
+        Ok(xml.to_string())
+    }
+}
+
+/// Add a disk or CD-ROM device right before `</devices>`.
+pub fn add_disk(xml: &str, disk: &DiskDevice) -> CoreResult<String> {
+    let source_xml = match &disk.source_path {
+        Some(p) if !p.is_empty() => format!("      <source file='{}'/>\n", xml_escape(p)),
+        _ => String::new(),
+    };
+    let fmt = disk.format.as_deref().unwrap_or(if disk.device == "cdrom" {
+        "raw"
+    } else {
+        "qcow2"
+    });
+    let mut driver_attrs = format!("name='qemu' type='{}'", xml_escape(fmt));
+    if let Some(c) = &disk.cache {
+        driver_attrs.push_str(&format!(" cache='{}'", xml_escape(c)));
+    }
+    if let Some(io) = &disk.io {
+        driver_attrs.push_str(&format!(" io='{}'", xml_escape(io)));
+    }
+    if let Some(d) = &disk.discard {
+        driver_attrs.push_str(&format!(" discard='{}'", xml_escape(d)));
+    }
+    let ro_xml = if disk.readonly || disk.device == "cdrom" {
+        "      <readonly/>\n"
+    } else {
+        ""
+    };
+
+    let snippet = format!(
+        "    <disk type='file' device='{}'>\n\
+           <driver {driver_attrs}/>\n\
+         {source_xml}\
+           <target dev='{}' bus='{}'/>\n\
+         {ro_xml}\
+         </disk>\n",
+        xml_escape(&disk.device),
+        xml_escape(&disk.target_dev),
+        xml_escape(&disk.bus),
+    );
+    insert_into_devices(xml, &snippet)
+}
+
+/// Remove a `<disk>` identified by its `<target dev='...'/>`.
+pub fn remove_disk(xml: &str, target_dev: &str) -> CoreResult<String> {
+    let doc =
+        roxmltree::Document::parse(xml).map_err(|e| CoreError::Xml(format!("invalid XML: {e}")))?;
+    let devices = doc
+        .root_element()
+        .children()
+        .find(|n| n.has_tag_name("devices"))
+        .ok_or_else(|| CoreError::Xml("missing <devices>".into()))?;
+
+    let disk = devices
+        .children()
+        .find(|n| {
+            n.has_tag_name("disk")
+                && n.children()
+                    .find(|c| c.has_tag_name("target"))
+                    .and_then(|t| t.attribute("dev"))
+                    == Some(target_dev)
+        })
+        .ok_or_else(|| CoreError::Xml(format!("disk '{target_dev}' not found")))?;
+
+    Ok(apply_splices(
+        xml,
+        vec![(expand_line_range(xml, disk.range()), String::new())],
+    ))
+}
+
+/// Surgically update the Nth `<interface>`'s source network, model, and multiqueue count
+/// while preserving its `<mac>` and `<address>` children.
+pub fn patch_network(
+    xml: &str,
+    index: usize,
+    source_network: &str,
+    model: &str,
+    queues: Option<u32>,
+) -> CoreResult<String> {
+    let doc =
+        roxmltree::Document::parse(xml).map_err(|e| CoreError::Xml(format!("invalid XML: {e}")))?;
+    let devices = doc
+        .root_element()
+        .children()
+        .find(|n| n.has_tag_name("devices"))
+        .ok_or_else(|| CoreError::Xml("missing <devices>".into()))?;
+
+    let iface = devices
+        .children()
+        .filter(|n| n.has_tag_name("interface"))
+        .nth(index)
+        .ok_or_else(|| CoreError::Xml(format!("network interface #{index} not found")))?;
+
+    let mut edits = Vec::new();
+    if let Some(src) = iface.children().find(|n| n.has_tag_name("source")) {
+        let attr = if iface.attribute("type") == Some("bridge") {
+            "bridge"
+        } else {
+            "network"
+        };
+        edits.push((
+            src.range(),
+            format!("<source {attr}='{}'/>", xml_escape(source_network)),
+        ));
+    }
+    if let Some(mdl) = iface.children().find(|n| n.has_tag_name("model")) {
+        edits.push((
+            mdl.range(),
+            format!("<model type='{}'/>", xml_escape(model)),
+        ));
+    }
+    if let Some(q) = queues {
+        let q = q.clamp(1, 8);
+        if let Some(drv) = iface.children().find(|n| n.has_tag_name("driver")) {
+            edits.push((drv.range(), format!("<driver name='vhost' queues='{q}'/>")));
+        } else {
+            let slice = &xml[iface.range()];
+            if let Some(close_rel) = slice.rfind("</interface>") {
+                let at = iface.range().start + close_rel;
+                edits.push((
+                    at..at,
+                    format!("      <driver name='vhost' queues='{q}'/>\n    "),
+                ));
+            }
+        }
+    }
+
+    Ok(apply_splices(xml, edits))
+}
+
+/// Attach or detach a USB host device (`<hostdev mode='subsystem' type='usb' managed='yes'>`).
+pub fn toggle_usb_hostdev(
+    xml: &str,
+    vendor_id: &str,
+    product_id: &str,
+    attach: bool,
+) -> CoreResult<String> {
+    let doc =
+        roxmltree::Document::parse(xml).map_err(|e| CoreError::Xml(format!("invalid XML: {e}")))?;
+    let devices = doc
+        .root_element()
+        .children()
+        .find(|n| n.has_tag_name("devices"))
+        .ok_or_else(|| CoreError::Xml("missing <devices>".into()))?;
+
+    let existing = devices.children().find(|n| {
+        if !n.has_tag_name("hostdev") || n.attribute("type") != Some("usb") {
+            return false;
+        }
+        let Some(src) = n.children().find(|c| c.has_tag_name("source")) else {
+            return false;
+        };
+        let vid = src
+            .children()
+            .find(|c| c.has_tag_name("vendor"))
+            .and_then(|v| v.attribute("id"));
+        let pid = src
+            .children()
+            .find(|c| c.has_tag_name("product"))
+            .and_then(|p| p.attribute("id"));
+        vid == Some(vendor_id) && pid == Some(product_id)
+    });
+
+    if attach {
+        if existing.is_some() {
+            return Ok(xml.to_string());
+        }
+        let snippet = format!(
+            "    <hostdev mode='subsystem' type='usb' managed='yes'>\n\
+               <source>\n\
+                 <vendor id='{}'/>\n\
+                 <product id='{}'/>\n\
+               </source>\n\
+             </hostdev>\n",
+            xml_escape(vendor_id),
+            xml_escape(product_id),
+        );
+        insert_into_devices(xml, &snippet)
+    } else if let Some(node) = existing {
+        Ok(apply_splices(
+            xml,
+            vec![(expand_line_range(xml, node.range()), String::new())],
+        ))
+    } else {
+        Ok(xml.to_string())
+    }
+}
+
+/// Add a `virtiofs` shared folder and ensure shared `memfd` memory backing exists.
+pub fn add_shared_folder(xml: &str, folder: &SharedFolder) -> CoreResult<String> {
+    let with_memfd = ensure_memfd_shared_backing(xml)?;
+    let snippet = format!(
+        "    <filesystem type='mount' accessmode='passthrough'>\n\
+           <driver type='virtiofs'/>\n\
+           <source dir='{}'/>\n\
+           <target dir='{}'/>\n\
+         </filesystem>\n",
+        xml_escape(&folder.source_dir),
+        xml_escape(&folder.target_tag),
+    );
+    insert_into_devices(&with_memfd, &snippet)
+}
+
+/// Remove a `<filesystem>` matching `target_tag`.
+pub fn remove_shared_folder(xml: &str, target_tag: &str) -> CoreResult<String> {
+    let doc =
+        roxmltree::Document::parse(xml).map_err(|e| CoreError::Xml(format!("invalid XML: {e}")))?;
+    let devices = doc
+        .root_element()
+        .children()
+        .find(|n| n.has_tag_name("devices"))
+        .ok_or_else(|| CoreError::Xml("missing <devices>".into()))?;
+
+    let node = devices
+        .children()
+        .find(|n| {
+            n.has_tag_name("filesystem")
+                && n.children()
+                    .find(|c| c.has_tag_name("target"))
+                    .and_then(|t| t.attribute("dir"))
+                    == Some(target_tag)
+        })
+        .ok_or_else(|| CoreError::Xml(format!("shared folder '{target_tag}' not found")))?;
+
+    Ok(apply_splices(
+        xml,
+        vec![(expand_line_range(xml, node.range()), String::new())],
+    ))
+}
+
+fn ensure_memfd_shared_backing(xml: &str) -> CoreResult<String> {
+    let doc =
+        roxmltree::Document::parse(xml).map_err(|e| CoreError::Xml(format!("invalid XML: {e}")))?;
+    let root = doc.root_element();
+    let has_memfd = root
+        .children()
+        .find(|n| n.has_tag_name("memoryBacking"))
+        .map(|mb| {
+            mb.children()
+                .any(|c| c.has_tag_name("source") && c.attribute("type") == Some("memfd"))
+                && mb
+                    .children()
+                    .any(|c| c.has_tag_name("access") && c.attribute("mode") == Some("shared"))
+        })
+        .unwrap_or(false);
+    if has_memfd {
+        return Ok(xml.to_string());
+    }
+
+    let snippet = "  <memoryBacking>\n    <source type='memfd'/>\n    <access mode='shared'/>\n  </memoryBacking>\n";
+    if let Some(mb) = root.children().find(|n| n.has_tag_name("memoryBacking")) {
+        Ok(apply_splices(
+            xml,
+            vec![(mb.range(), snippet.trim().into())],
+        ))
+    } else if let Some(pos) = root.range().end.checked_sub("</domain>".len()) {
+        Ok(apply_splices(xml, vec![(pos..pos, snippet.into())]))
+    } else {
+        Ok(xml.to_string())
+    }
+}
+
+fn insert_into_devices(xml: &str, snippet: &str) -> CoreResult<String> {
+    let doc =
+        roxmltree::Document::parse(xml).map_err(|e| CoreError::Xml(format!("invalid XML: {e}")))?;
+    let devices = doc
+        .root_element()
+        .children()
+        .find(|n| n.has_tag_name("devices"))
+        .ok_or_else(|| CoreError::Xml("missing <devices> element".into()))?;
+    let slice = &xml[devices.range()];
+    let close_rel = slice
+        .rfind("</devices>")
+        .ok_or_else(|| CoreError::Xml("malformed </devices>".into()))?;
+    let insert_at = devices.range().start + close_rel;
+    Ok(apply_splices(
+        xml,
+        vec![(insert_at..insert_at, snippet.into())],
+    ))
+}
+
+/// Expand a node's byte range to consume leading indentation and trailing newline when deleting.
+fn expand_line_range(xml: &str, range: Range<usize>) -> Range<usize> {
+    let bytes = xml.as_bytes();
+    let mut start = range.start;
+    while start > 0 && (bytes[start - 1] == b' ' || bytes[start - 1] == b'\t') {
+        start -= 1;
+    }
+    let mut end = range.end;
+    if end < bytes.len() && bytes[end] == b'\r' {
+        end += 1;
+    }
+    if end < bytes.len() && bytes[end] == b'\n' {
+        end += 1;
+    }
+    start..end
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const VIRT_MANAGER_XML: &str = r#"<domain type='kvm' xmlns:qemu='http://libvirt.org/schemas/domain/qemu/1.0'>
+  <!-- Custom user comment that MUST survive surgical edits -->
+  <name>arch-virt-manager</name>
+  <uuid>11111111-2222-3333-4444-555555555555</uuid>
+  <metadata>
+    <libosinfo:libosinfo xmlns:libosinfo="http://libosinfo.org/xmlns/libvirt/domain/1.0">
+      <libosinfo:os id="http://archlinux.org/archlinux/rolling"/>
+    </libosinfo:libosinfo>
+  </metadata>
+  <memory unit='KiB'>4194304</memory>
+  <currentMemory unit='KiB'>4194304</currentMemory>
+  <vcpu placement='static'>4</vcpu>
+  <os firmware='efi'>
+    <type arch='x86_64' machine='pc-q35-9.2'>hvm</type>
+    <boot dev='hd'/>
+  </os>
+  <cpu mode='host-passthrough'>
+    <topology sockets='1' dies='1' cores='4' threads='1'/>
+  </cpu>
+  <devices>
+    <disk type='file' device='disk'>
+      <driver name='qemu' type='qcow2' cache='none' io='io_uring' discard='unmap'/>
+      <source file='/var/lib/libvirt/images/arch.qcow2'/>
+      <target dev='vda' bus='virtio'/>
+      <address type='pci' domain='0x0000' bus='0x04' slot='0x00' function='0x0'/>
+    </disk>
+    <disk type='file' device='cdrom'>
+      <driver name='qemu' type='raw'/>
+      <target dev='sda' bus='sata'/>
+      <readonly/>
+    </disk>
+    <interface type='network'>
+      <mac address='52:54:00:aa:bb:cc'/>
+      <source network='default'/>
+      <model type='virtio'/>
+      <address type='pci' domain='0x0000' bus='0x01' slot='0x00' function='0x0'/>
+    </interface>
+  </devices>
+  <qemu:override>
+    <qemu:device alias='video0'>
+      <qemu:frontend>
+        <qemu:property name='venus' type='bool' value='true'/>
+      </qemu:frontend>
+    </qemu:device>
+  </qemu:override>
+</domain>
+"#;
+
+    #[test]
+    fn surgical_edits_preserve_virt_manager_xml() {
+        let mut xml = VIRT_MANAGER_XML.to_string();
+        xml = patch_vcpus(&xml, 6).unwrap();
+        xml = patch_memory_mib(&xml, 8192).unwrap();
+        xml = patch_cdrom_iso(&xml, "sda", Some("/isos/cachyos.iso")).unwrap();
+        xml = patch_network(&xml, 0, "default", "virtio", Some(6)).unwrap();
+        xml = toggle_usb_hostdev(&xml, "0x046d", "0xc52b", true).unwrap();
+        xml = add_shared_folder(
+            &xml,
+            &SharedFolder {
+                source_dir: "/home/user/share".into(),
+                target_tag: "hostshare".into(),
+                driver: "virtiofs".into(),
+            },
+        )
+        .unwrap();
+        xml = patch_boot_order(&xml, &["cdrom".into(), "hd".into()]).unwrap();
+
+        validate_xml_syntax(&xml).expect("patched XML must stay well-formed");
+
+        // Untouched virt-manager artifacts remain byte-for-byte intact!
+        assert!(xml.contains("<!-- Custom user comment that MUST survive surgical edits -->"));
+        assert!(xml.contains("<libosinfo:os id=\"http://archlinux.org/archlinux/rolling\"/>"));
+        assert!(xml.contains("<mac address='52:54:00:aa:bb:cc'/>"));
+        assert!(xml.contains(
+            "<address type='pci' domain='0x0000' bus='0x04' slot='0x00' function='0x0'/>"
+        ));
+        assert!(xml.contains("<qemu:property name='venus' type='bool' value='true'/>"));
+
+        // Edited fields took effect accurately.
+        let cfg = parse_vm_config("test-uuid", &xml).unwrap();
+        assert_eq!(cfg.vcpus, 6);
+        assert_eq!(cfg.memory_mib, 8192);
+        assert_eq!(cfg.boot_order, vec!["cdrom", "hd"]);
+        assert_eq!(cfg.networks[0].queues, Some(6));
+        assert_eq!(cfg.usb_devices.len(), 1);
+        assert_eq!(cfg.shared_folders.len(), 1);
+        assert!(cfg.has_memfd_shared);
+        assert_eq!(
+            cfg.disks[1].source_path.as_deref(),
+            Some("/isos/cachyos.iso")
+        );
+    }
+}

@@ -1,6 +1,7 @@
 //! `vmui` — fast native KVM/QEMU desktop manager.
 
 mod dialogs;
+mod edit_vm;
 mod theme;
 mod vm_list;
 mod window;

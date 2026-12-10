@@ -34,6 +34,7 @@ struct AppState {
     row_order: Vec<String>,
     active_display: Option<(String, vmui_display::VmDisplayWidget)>,
     connecting_display_uuid: Option<String>,
+    loaded_edit_uuid: Option<String>,
 }
 
 impl AppState {
@@ -90,6 +91,7 @@ pub fn build_main_window(app: &Application, uri: String, startup_at: Instant) ->
         row_order: Vec::new(),
         active_display: None,
         connecting_display_uuid: None,
+        loaded_edit_uuid: None,
     }));
 
     let outer = GtkBox::new(Orientation::Vertical, 0);
@@ -425,6 +427,8 @@ pub fn build_main_window(app: &Application, uri: String, startup_at: Instant) ->
         let st = Rc::clone(&state);
         let det = Rc::clone(&details);
         let toggle_fs = Rc::clone(&toggle_fullscreen);
+        let win_weak_detail = window.downgrade();
+        let err_detail = Rc::clone(&show_error);
         Rc::new(move || {
             let (vm_opt, backend_opt, stats_snap, need_connect_uuid, need_disconnect) = {
                 let st_ref = st.borrow();
@@ -617,7 +621,7 @@ pub fn build_main_window(app: &Application, uri: String, startup_at: Instant) ->
                     det.screen_host.append(&offline);
                 }
             } else if let Some(connect_uuid) = need_connect_uuid
-                && let Some(backend) = backend_opt
+                && let Some(backend) = backend_opt.clone()
             {
                 st.borrow_mut().connecting_display_uuid = Some(connect_uuid.clone());
                 clear_box(&det.screen_host);
@@ -670,13 +674,23 @@ pub fn build_main_window(app: &Application, uri: String, startup_at: Instant) ->
                 });
             }
 
-            if det.edit_host.first_child().is_none() {
-                let l = Label::new(Some(
-                    "Surgical XML & hardware editor attaches in Milestone 4.",
-                ));
-                l.add_css_class("text-secondary");
-                l.set_halign(Align::Start);
-                det.edit_host.append(&l);
+            // Load Edit VM panel lazily when the Edit tab is visible or VM selection changed.
+            let should_load_edit = {
+                let s = st.borrow();
+                s.active_tab == "edit" && s.loaded_edit_uuid.as_deref() != Some(vm.uuid.as_str())
+            };
+            if should_load_edit
+                && let Some(backend) = backend_opt.clone()
+                && let Some(win) = win_weak_detail.upgrade()
+            {
+                st.borrow_mut().loaded_edit_uuid = Some(vm.uuid.clone());
+                crate::edit_vm::populate_edit_panel(
+                    &det.edit_host,
+                    win.upcast_ref::<gtk4::Window>(),
+                    backend,
+                    vm.uuid.clone(),
+                    Rc::clone(&err_detail),
+                );
             }
             if det.snap_host.first_child().is_none() {
                 let l = Label::new(Some("Snapshot manager attaches in Milestone 6."));
@@ -763,6 +777,7 @@ pub fn build_main_window(app: &Application, uri: String, startup_at: Instant) ->
     let switch_tab: Rc<dyn Fn(&str)> = {
         let st = Rc::clone(&state);
         let det = Rc::clone(&details);
+        let ref_det = Rc::clone(&refresh_detail);
         Rc::new(move |tab: &str| {
             st.borrow_mut().active_tab = tab.to_string();
             det.tab_stack.set_visible_child_name(tab);
@@ -777,6 +792,7 @@ pub fn build_main_window(app: &Application, uri: String, startup_at: Instant) ->
                     btn.remove_css_class("active-tab");
                 }
             }
+            ref_det();
         })
     };
 
