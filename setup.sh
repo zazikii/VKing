@@ -216,6 +216,20 @@ setup_system() {
         warn "Libvirt 'default' network is not defined. Check /usr/share/libvirt/networks/default.xml."
     fi
 
+    # Allow VM DHCP, DNS, and NAT forwarding on virbr0 when UFW (default on CachyOS) or firewalld is active.
+    if command -v ufw >/dev/null 2>&1 && sudo ufw status 2>/dev/null | grep -q "Status: active"; then
+        log "Detected active UFW firewall — allowing VM DHCP/DNS/NAT on virbr0..."
+        sudo ufw allow in on virbr0 to any port 67 proto udp comment "${APP_NAME} libvirt DHCP" >/dev/null || true
+        sudo ufw allow in on virbr0 to any port 53 comment "${APP_NAME} libvirt DNS" >/dev/null || true
+        sudo ufw route allow in on virbr0 comment "${APP_NAME} libvirt NAT out" >/dev/null || true
+        sudo ufw route allow out on virbr0 comment "${APP_NAME} libvirt NAT in" >/dev/null || true
+        sudo ufw reload >/dev/null 2>&1 || true
+    elif command -v firewall-cmd >/dev/null 2>&1 && systemctl is-active --quiet firewalld 2>/dev/null; then
+        log "Detected active firewalld — binding virbr0 to libvirt zone..."
+        sudo firewall-cmd --zone=libvirt --add-interface=virbr0 --permanent >/dev/null 2>&1 || true
+        sudo firewall-cmd --reload >/dev/null 2>&1 || true
+    fi
+
     # Check btrfs Copy-on-Write on /var/lib/libvirt/images and let the user decide.
     local images_dir="/var/lib/libvirt/images"
     sudo mkdir -p "${images_dir}"

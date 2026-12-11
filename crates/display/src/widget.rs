@@ -48,26 +48,34 @@ impl VmDisplayWidget {
         let alive = Rc::new(Cell::new(true));
 
         // ---------------------------------------------------------------------
-        // Display HUD bar
+        // Display HUD bar (ellipsized labels so HUD never widens tiled windows)
         // ---------------------------------------------------------------------
-        let hud = GtkBox::new(Orientation::Horizontal, 8);
+        let hud = GtkBox::new(Orientation::Horizontal, 6);
         hud.add_css_class("display-hud");
+        hud.set_size_request(0, -1);
 
         let transport_lbl = Label::new(Some("Connecting..."));
         transport_lbl.add_css_class("mono-sm");
         transport_lbl.set_halign(Align::Start);
+        transport_lbl.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+        transport_lbl.set_width_chars(0);
+        transport_lbl.set_max_width_chars(30);
         hud.append(&transport_lbl);
 
-        let capture_lbl = Label::new(Some(
-            "Click screen to capture keyboard (Right Ctrl releases)",
-        ));
+        let capture_lbl = Label::new(Some("Click to capture (Right Ctrl releases)"));
         capture_lbl.add_css_class("text-secondary");
         capture_lbl.set_hexpand(true);
         capture_lbl.set_halign(Align::Center);
+        capture_lbl.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+        capture_lbl.set_width_chars(0);
+        capture_lbl.set_tooltip_text(Some(
+            "Click inside the VM screen to send keyboard input. Press Right Ctrl to release.",
+        ));
         hud.append(&capture_lbl);
 
         let resize_toggle = ToggleButton::with_label("Auto-resize");
         resize_toggle.set_active(true);
+        resize_toggle.set_tooltip_text(Some("Resize guest display to fit window"));
         {
             let ar = Rc::clone(&auto_resize);
             resize_toggle.connect_toggled(move |b| ar.set(b.is_active()));
@@ -76,6 +84,7 @@ impl VmDisplayWidget {
 
         let mute_toggle = ToggleButton::with_label("Sound");
         mute_toggle.set_active(true);
+        mute_toggle.set_tooltip_text(Some("Toggle VM audio playback"));
         {
             let ac = audio_ctrl.clone();
             mute_toggle.connect_toggled(move |b| {
@@ -87,9 +96,11 @@ impl VmDisplayWidget {
         hud.append(&mute_toggle);
 
         let cad_btn = Button::with_label("Ctrl+Alt+Del");
+        cad_btn.set_tooltip_text(Some("Send Ctrl+Alt+Del to guest"));
         hud.append(&cad_btn);
 
-        let fs_btn = Button::with_label("Fullscreen (F11)");
+        let fs_btn = Button::with_label("F11");
+        fs_btn.set_tooltip_text(Some("Toggle fullscreen (F11)"));
         fs_btn.connect_clicked(move |_| on_toggle_fullscreen());
         hud.append(&fs_btn);
 
@@ -102,7 +113,9 @@ impl VmDisplayWidget {
         err_banner.set_margin_start(10);
         err_banner.set_margin_end(10);
         err_banner.set_wrap(true);
-        err_banner.set_halign(Align::Start);
+        err_banner.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
+        err_banner.set_halign(Align::Fill);
+        err_banner.set_xalign(0.0);
         err_banner.set_visible(false);
         root.append(&err_banner);
 
@@ -117,6 +130,7 @@ impl VmDisplayWidget {
             .hexpand(true)
             .vexpand(true)
             .build();
+        picture.set_size_request(1, 1);
 
         let offload = GraphicsOffload::builder()
             .child(&picture)
@@ -125,6 +139,7 @@ impl VmDisplayWidget {
         offload.add_css_class("display-stage");
         offload.set_hexpand(true);
         offload.set_vexpand(true);
+        offload.set_size_request(1, 1);
         root.append(&offload);
 
         let (input_tx, input_rx) = async_channel::unbounded::<InputCmd>();
@@ -146,11 +161,9 @@ impl VmDisplayWidget {
                 cap.set(on);
                 if let Some(lbl) = lbl_weak.upgrade() {
                     if on {
-                        lbl.set_text(
-                            "Input captured — Press Right Ctrl to release mouse & keyboard",
-                        );
+                        lbl.set_text("Captured — Right Ctrl releases");
                     } else {
-                        lbl.set_text("Click screen to capture keyboard (Right Ctrl releases)");
+                        lbl.set_text("Click to capture (Right Ctrl releases)");
                     }
                 }
             })
@@ -309,7 +322,7 @@ impl VmDisplayWidget {
             });
         }
 
-        // 1 Hz telemetry + debounced dynamic guest resize timer
+        // Telemetry + responsive debounced dynamic guest resize timer
         {
             let paint_clone = paintable.clone();
             let lbl_weak = transport_lbl.downgrade();
@@ -319,35 +332,43 @@ impl VmDisplayWidget {
             let ar = Rc::clone(&auto_resize);
             let alive_t = Rc::clone(&alive);
             let last_sent_size = Cell::new((0u32, 0u32));
+            let tick = Cell::new(0u32);
 
-            glib::timeout_add_local(Duration::from_millis(500), move || {
+            glib::timeout_add_local(Duration::from_millis(250), move || {
                 if !alive_t.get() {
                     return glib::ControlFlow::Break;
                 }
-                let (transport, gw, gh, frames_half_sec) = paint_clone.take_telemetry();
-                let fps = frames_half_sec * 2;
-                if let Some(lbl) = lbl_weak.upgrade() {
-                    lbl.set_text(&format!(
-                        "{}  ·  {}×{}  ·  {} FPS",
-                        transport.short_label(),
-                        gw,
-                        gh,
-                        fps
-                    ));
-                }
-                if let Some(eb) = err_weak.upgrade() {
-                    if transport.is_error() {
-                        eb.set_text(&transport.short_label());
-                        eb.set_visible(true);
-                    } else {
-                        eb.set_visible(false);
+                let t = tick.get().wrapping_add(1);
+                tick.set(t);
+
+                // Update FPS / telemetry label every 500 ms.
+                if t.is_multiple_of(2) {
+                    let (transport, gw, gh, frames_half_sec) = paint_clone.take_telemetry();
+                    let fps = frames_half_sec * 2;
+                    if let Some(lbl) = lbl_weak.upgrade() {
+                        lbl.set_text(&format!(
+                            "{}  ·  {}×{}  ·  {} FPS",
+                            transport.short_label(),
+                            gw,
+                            gh,
+                            fps
+                        ));
+                    }
+                    if let Some(eb) = err_weak.upgrade() {
+                        if transport.is_error() {
+                            eb.set_text(&transport.short_label());
+                            eb.set_visible(true);
+                        } else {
+                            eb.set_visible(false);
+                        }
                     }
                 }
 
-                // Dynamic guest resize when Auto-resize is active and widget dimensions stabilized.
+                // Dynamic guest resize when Auto-resize is active and widget dimensions changed.
                 if ar.get()
                     && let Some(pic) = pic_weak.upgrade()
                 {
+                    let (gw, gh) = paint_clone.guest_size();
                     let scale = pic.scale_factor().max(1) as u32;
                     let w = (pic.width().max(0) as u32) * scale;
                     let h = (pic.height().max(0) as u32) * scale;

@@ -331,7 +331,14 @@ listbox.vm-list > row:selected {
 .display-hud {
     background-color: @bg_surface;
     border-bottom: 1px solid @border_subtle;
-    padding: 6px 12px;
+    padding: 5px 10px;
+}
+
+.zaziki-panel-header button,
+.display-hud button,
+.display-hud togglebutton {
+    padding: 4px 9px;
+    min-height: 26px;
 }
 
 .display-stage {

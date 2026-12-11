@@ -138,8 +138,13 @@ pub fn build_main_window(
     // -------------------------------------------------------------------------
     // Top bar
     // -------------------------------------------------------------------------
-    let topbar = GtkBox::new(Orientation::Horizontal, 10);
+    let topbar = GtkBox::new(Orientation::Horizontal, 8);
     topbar.add_css_class("zaziki-topbar");
+
+    let sidebar_btn = Button::from_icon_name("sidebar-show-symbolic");
+    sidebar_btn.add_css_class("flat-btn");
+    sidebar_btn.set_tooltip_text(Some("Toggle VM list sidebar (Ctrl+B)"));
+    topbar.append(&sidebar_btn);
 
     let brand_logo = crate::logo::logo_image(26);
     topbar.append(&brand_logo);
@@ -152,6 +157,8 @@ pub fn build_main_window(
     conn_pill.add_css_class("mono-sm");
     conn_pill.set_hexpand(true);
     conn_pill.set_halign(Align::Start);
+    conn_pill.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+    conn_pill.set_width_chars(0);
     conn_pill.set_margin_start(6);
     topbar.append(&conn_pill);
 
@@ -160,9 +167,9 @@ pub fn build_main_window(
     new_vm_btn.set_tooltip_text(Some("Create a new VM (Ctrl+N)"));
     topbar.append(&new_vm_btn);
 
-    let setup_btn = Button::with_label("Setup Check");
+    let setup_btn = Button::with_label("Setup");
     setup_btn.set_tooltip_text(Some(
-        "Verify KVM, libvirt, permissions, network, UEFI & btrfs",
+        "Verify KVM, libvirt, permissions, network, firewall, UEFI & btrfs",
     ));
     topbar.append(&setup_btn);
 
@@ -183,8 +190,11 @@ pub fn build_main_window(
 
     let banner_label = Label::new(None);
     banner_label.set_hexpand(true);
-    banner_label.set_halign(Align::Start);
+    banner_label.set_halign(Align::Fill);
+    banner_label.set_xalign(0.0);
     banner_label.set_wrap(true);
+    banner_label.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
+    banner_label.set_width_chars(0);
     banner_box.append(&banner_label);
 
     let banner_fix_btn = Button::new();
@@ -209,14 +219,23 @@ pub fn build_main_window(
     // -------------------------------------------------------------------------
     let paned = Paned::new(Orientation::Horizontal);
     paned.set_vexpand(true);
-    paned.set_position(320);
-    paned.set_shrink_start_child(false);
-    paned.set_shrink_end_child(false);
+    paned.set_position(240);
+    paned.set_shrink_start_child(true);
+    paned.set_shrink_end_child(true);
 
     // Left sidebar
     let sidebar = GtkBox::new(Orientation::Vertical, 6);
     sidebar.add_css_class("zaziki-sidebar");
-    sidebar.set_width_request(280);
+    sidebar.set_width_request(170);
+
+    {
+        let side_w = sidebar.downgrade();
+        sidebar_btn.connect_clicked(move |_| {
+            if let Some(s) = side_w.upgrade() {
+                s.set_visible(!s.is_visible());
+            }
+        });
+    }
 
     let search = SearchEntry::new();
     search.set_placeholder_text(Some("Filter VMs... (Ctrl+F)"));
@@ -271,11 +290,13 @@ pub fn build_main_window(
     sidebar.append(&sidebar_stack);
     paned.set_start_child(Some(&sidebar));
 
-    // Right main pane
+    // Right main pane (non-homogeneous stacks so Screen tab never inherits Edit tab width)
     let detail_stack = Stack::new();
     detail_stack.add_css_class("zaziki-main");
     detail_stack.set_transition_type(StackTransitionType::Crossfade);
     detail_stack.set_transition_duration(120);
+    detail_stack.set_hhomogeneous(false);
+    detail_stack.set_vhomogeneous(false);
     detail_stack.set_hexpand(true);
     detail_stack.set_vexpand(true);
 
@@ -293,13 +314,15 @@ pub fn build_main_window(
     // Selected VM view
     let vm_view = GtkBox::new(Orientation::Vertical, 0);
 
-    let header = GtkBox::new(Orientation::Vertical, 10);
+    let header = GtkBox::new(Orientation::Vertical, 8);
     header.add_css_class("zaziki-panel-header");
 
-    let header_row = GtkBox::new(Orientation::Horizontal, 10);
+    let header_row = GtkBox::new(Orientation::Horizontal, 8);
     let name_label = Label::new(Some(""));
     name_label.add_css_class("heading-xl");
     name_label.set_halign(Align::Start);
+    name_label.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+    name_label.set_width_chars(0);
 
     let pill = StatusPill::new(VmState::ShutOff);
 
@@ -307,21 +330,35 @@ pub fn build_main_window(
     subtitle_label.add_css_class("mono-sm");
     subtitle_label.set_hexpand(true);
     subtitle_label.set_halign(Align::Start);
-    subtitle_label.set_margin_start(6);
+    subtitle_label.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+    subtitle_label.set_width_chars(0);
+    subtitle_label.set_margin_start(4);
+
+    let tab_screen_btn = Button::with_label("Screen");
+    tab_screen_btn.add_css_class("tab-btn");
+    tab_screen_btn.add_css_class("active-tab");
+    let tab_edit_btn = Button::with_label("Edit");
+    tab_edit_btn.add_css_class("tab-btn");
+    let tab_snap_btn = Button::with_label("Snapshots");
+    tab_snap_btn.add_css_class("tab-btn");
 
     header_row.append(&name_label);
     header_row.append(&pill.container);
     header_row.append(&subtitle_label);
+    header_row.append(&tab_screen_btn);
+    header_row.append(&tab_edit_btn);
+    header_row.append(&tab_snap_btn);
     header.append(&header_row);
 
-    // Controls + Tab bar
-    let ctrl_row = GtkBox::new(Orientation::Horizontal, 6);
+    // Power controls row (compact so narrow tiled windows never clip controls or VM display)
+    let ctrl_row = GtkBox::new(Orientation::Horizontal, 5);
     let start_btn = Button::with_label("Start");
     start_btn.add_css_class("primary-action");
     let shutdown_btn = Button::with_label("Shut Down");
     let reboot_btn = Button::with_label("Reboot");
     let pause_btn = Button::with_label("Pause");
-    let save_btn = Button::with_label("Save State");
+    let save_btn = Button::with_label("Save");
+    save_btn.set_tooltip_text(Some("Save VM state to disk"));
     let force_off_btn = Button::with_label("Force Off");
     force_off_btn.add_css_class("destructive-action");
     let delete_btn = Button::with_label("Delete");
@@ -334,26 +371,10 @@ pub fn build_main_window(
     ctrl_row.append(&save_btn);
     ctrl_row.append(&force_off_btn);
     ctrl_row.append(&delete_btn);
-
-    let spacer = GtkBox::new(Orientation::Horizontal, 0);
-    spacer.set_hexpand(true);
-    ctrl_row.append(&spacer);
-
-    let tab_screen_btn = Button::with_label("Screen");
-    tab_screen_btn.add_css_class("tab-btn");
-    tab_screen_btn.add_css_class("active-tab");
-    let tab_edit_btn = Button::with_label("Edit");
-    tab_edit_btn.add_css_class("tab-btn");
-    let tab_snap_btn = Button::with_label("Snapshots");
-    tab_snap_btn.add_css_class("tab-btn");
-
-    ctrl_row.append(&tab_screen_btn);
-    ctrl_row.append(&tab_edit_btn);
-    ctrl_row.append(&tab_snap_btn);
     header.append(&ctrl_row);
 
     // Compact live metric chips row
-    let metrics_row = GtkBox::new(Orientation::Horizontal, 8);
+    let metrics_row = GtkBox::new(Orientation::Horizontal, 6);
     let (cpu_chip, cpu_val) = metric_chip("CPU");
     let (ram_chip, ram_val) = metric_chip("MEMORY");
     let (disk_chip, disk_val) = metric_chip("DISK I/O");
@@ -374,10 +395,13 @@ pub fn build_main_window(
     let tab_stack = Stack::new();
     tab_stack.set_transition_type(StackTransitionType::Crossfade);
     tab_stack.set_transition_duration(120);
+    tab_stack.set_hhomogeneous(false);
+    tab_stack.set_vhomogeneous(false);
     tab_stack.set_vexpand(true);
     tab_stack.set_hexpand(true);
 
     let screen_host = GtkBox::new(Orientation::Vertical, 0);
+    screen_host.set_size_request(1, 1);
     screen_host.set_vexpand(true);
     screen_host.set_hexpand(true);
     tab_stack.add_named(&screen_host, Some("screen"));
@@ -660,8 +684,11 @@ pub fn build_main_window(
                 for note in &vm.fallback_notes {
                     let lbl = Label::new(Some(note));
                     lbl.add_css_class("warn-banner");
-                    lbl.set_halign(Align::Start);
+                    lbl.set_halign(Align::Fill);
+                    lbl.set_xalign(0.0);
                     lbl.set_wrap(true);
+                    lbl.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
+                    lbl.set_width_chars(0);
                     det.notes_box.append(&lbl);
                 }
             }
@@ -1289,6 +1316,7 @@ pub fn build_main_window(
     let key_ctrl = EventControllerKey::new();
     {
         let search_weak = search.downgrade();
+        let side_weak = sidebar.downgrade();
         let win_weak = window.downgrade();
         let sw = Rc::clone(&switch_tab);
         let toggle_fs = Rc::clone(&toggle_fullscreen);
@@ -1296,6 +1324,12 @@ pub fn build_main_window(
         key_ctrl.connect_key_pressed(move |_, key, _, mods| {
             let ctrl = mods.contains(gdk::ModifierType::CONTROL_MASK);
             let alt = mods.contains(gdk::ModifierType::ALT_MASK);
+            if ctrl && (key == gdk::Key::b || key == gdk::Key::B) {
+                if let Some(s) = side_weak.upgrade() {
+                    s.set_visible(!s.is_visible());
+                }
+                return glib::Propagation::Stop;
+            }
             if ctrl && (key == gdk::Key::n || key == gdk::Key::N) {
                 open_wiz();
                 return glib::Propagation::Stop;
@@ -1501,10 +1535,14 @@ fn metric_chip(title: &str) -> (GtkBox, Label) {
     let k = Label::new(Some(title));
     k.add_css_class("mono-sm");
     k.set_halign(Align::Start);
+    k.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+    k.set_width_chars(0);
 
     let v = Label::new(Some("—"));
     v.add_css_class("mono");
     v.set_halign(Align::Start);
+    v.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+    v.set_width_chars(0);
 
     chip.append(&k);
     chip.append(&v);

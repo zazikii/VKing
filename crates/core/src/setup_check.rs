@@ -125,7 +125,12 @@ pub fn run_setup_checks(
         });
     }
 
-    // 5. UEFI firmware (OVMF)
+    // 5. Firewall check for virbr0 DHCP/DNS/NAT (CachyOS enables UFW by default)
+    if let Some(fw_item) = check_firewall_virbr0() {
+        items.push(fw_item);
+    }
+
+    // 6. UEFI firmware (OVMF)
     if caps.uefi_available {
         items.push(SetupCheckItem {
             id: "uefi",
@@ -200,6 +205,47 @@ pub fn run_setup_checks(
     }
 
     items
+}
+
+fn check_firewall_virbr0() -> Option<SetupCheckItem> {
+    let ufw_conf = std::fs::read_to_string("/etc/ufw/ufw.conf").ok()?;
+    let enabled = ufw_conf
+        .lines()
+        .any(|l| l.trim().eq_ignore_ascii_case("ENABLED=yes"));
+    if !enabled {
+        return None;
+    }
+
+    // `/etc/ufw/user.rules` is often 0640 root:root; if readable and already mentions virbr0, pass cleanly.
+    let has_virbr0_rule = std::fs::read_to_string("/etc/ufw/user.rules")
+        .map(|rules| rules.contains("virbr0"))
+        .unwrap_or(false);
+
+    if has_virbr0_rule {
+        Some(SetupCheckItem {
+            id: "firewall",
+            title: "Firewall (UFW / virbr0)",
+            severity: SetupSeverity::Ok,
+            detail: "UFW rules for libvirt bridge 'virbr0' are configured.".into(),
+            fix_command: None,
+        })
+    } else {
+        Some(SetupCheckItem {
+            id: "firewall",
+            title: "Firewall (UFW may block VM DHCP/DNS)",
+            severity: SetupSeverity::Warning,
+            detail: "UFW firewall is enabled. Without virbr0 rules, VMs cannot get an IP via DHCP \
+                     or reach the internet ('autoconfiguration failed')."
+                .into(),
+            fix_command: Some(
+                "sudo ufw allow in on virbr0 to any port 67 proto udp && \
+                 sudo ufw allow in on virbr0 to any port 53 && \
+                 sudo ufw route allow in on virbr0 && \
+                 sudo ufw route allow out on virbr0 && sudo ufw reload"
+                    .into(),
+            ),
+        })
+    }
 }
 
 fn user_in_group(group_name: &str) -> bool {
