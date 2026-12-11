@@ -20,6 +20,13 @@ cd VKing
 ./setup.sh
 ```
 
+To update later:
+
+```bash
+./update.sh           # fast git pull + release rebuild + reinstall
+./update.sh --system  # also re-run system/firewall/libvirt setup checks
+```
+
 `setup.sh` never runs as root (invoking `sudo` only where required), installs all `core`/`extra` dependencies, initializes Rust stable, checks `/dev/kvm`, GPU render nodes (`/dev/dri/renderD*`), libvirt, user groups, the `default` NAT network, and btrfs copy-on-write (explaining the performance vs. checksums trade-off before making any change), then builds and installs `~/.local/bin/vking`, `~/.local/share/icons/hicolor/512x512/apps/vking.png`, and `~/.local/share/applications/vking.desktop`.
 
 ### Manual build & run
