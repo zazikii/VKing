@@ -1,15 +1,15 @@
-//! Embedded VKing vector logo loader (renders crisply at any HiDPI scale via gdk-pixbuf/librsvg).
+//! Embedded VKing PNG logo loader (renders crisply at HiDPI scales via `gdk-pixbuf`).
 
 use gtk4::gdk_pixbuf::Pixbuf;
 use gtk4::{Image, gdk, gio, glib};
 
-const VKING_LOGO_SVG: &[u8] = include_bytes!("../assets/vking-logo.svg");
+const VKING_LOGO_PNG: &[u8] = include_bytes!("../assets/vking-logo.png");
 
-/// Build a crisp `gtk4::Image` rendering the VKing SVG logo at `pixel_size x pixel_size`.
+/// Build a crisp `gtk4::Image` rendering the VKing logo at `pixel_size x pixel_size`.
 pub fn logo_image(pixel_size: i32) -> Image {
-    let stream = gio::MemoryInputStream::from_bytes(&glib::Bytes::from_static(VKING_LOGO_SVG));
-    // Render at 2x resolution so HiDPI displays stay razor sharp.
-    let render_px = (pixel_size * 2).max(32);
+    let stream = gio::MemoryInputStream::from_bytes(&glib::Bytes::from_static(VKING_LOGO_PNG));
+    // Decode at 2x resolution so HiDPI displays stay sharp.
+    let render_px = (pixel_size * 2).clamp(32, 512);
     if let Ok(pixbuf) =
         Pixbuf::from_stream_at_scale(&stream, render_px, render_px, true, gio::Cancellable::NONE)
     {

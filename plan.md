@@ -1,6 +1,6 @@
 # `VKing` Implementation Plan
 
-Application name: `VKing` (stored in a single constant `vmui_core::APP_NAME`, binary `vking`, icon `crates/app/assets/vking-logo.svg`).
+Application name: `VKing` (stored in a single constant `vmui_core::APP_NAME`, binary `vking`, icon `crates/app/assets/vking-logo.png`).
 
 ## Key Technical Choices
 

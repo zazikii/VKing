@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="crates/app/assets/vking-logo.svg" width="96" height="96" alt="VKing Logo"/>
+  <img src="crates/app/assets/vking-logo.png" width="96" height="96" alt="VKing Logo"/>
 </p>
 
 <h1 align="center">VKing</h1>
@@ -20,7 +20,7 @@ cd VKing
 ./setup.sh
 ```
 
-`setup.sh` never runs as root (invoking `sudo` only where required), installs all `core`/`extra` dependencies, initializes Rust stable, checks `/dev/kvm`, GPU render nodes (`/dev/dri/renderD*`), libvirt, user groups, the `default` NAT network, and btrfs copy-on-write (explaining the performance vs. checksums trade-off before making any change), then builds and installs `~/.local/bin/vking`, `~/.local/share/icons/hicolor/scalable/apps/vking.svg`, and `~/.local/share/applications/vking.desktop`.
+`setup.sh` never runs as root (invoking `sudo` only where required), installs all `core`/`extra` dependencies, initializes Rust stable, checks `/dev/kvm`, GPU render nodes (`/dev/dri/renderD*`), libvirt, user groups, the `default` NAT network, and btrfs copy-on-write (explaining the performance vs. checksums trade-off before making any change), then builds and installs `~/.local/bin/vking`, `~/.local/share/icons/hicolor/512x512/apps/vking.png`, and `~/.local/share/applications/vking.desktop`.
 
 ### Manual build & run
 

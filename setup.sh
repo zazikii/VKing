@@ -236,13 +236,13 @@ setup_system() {
 install_desktop_entry() {
     local bin_path="$1"
     local app_dir="${HOME}/.local/share/applications"
-    local icon_dir="${HOME}/.local/share/icons/hicolor/scalable/apps"
+    local icon_dir="${HOME}/.local/share/icons/hicolor/512x512/apps"
     mkdir -p "${app_dir}" "${icon_dir}"
 
-    local icon_src="${SCRIPT_DIR}/crates/app/assets/vking-logo.svg"
+    local icon_src="${SCRIPT_DIR}/crates/app/assets/vking-logo.png"
     if [[ -f "${icon_src}" ]]; then
-        install -Dm644 "${icon_src}" "${icon_dir}/${BIN_NAME}.svg"
-        log "Installed icon: ${icon_dir}/${BIN_NAME}.svg"
+        install -Dm644 "${icon_src}" "${icon_dir}/${BIN_NAME}.png"
+        log "Installed icon: ${icon_dir}/${BIN_NAME}.png"
     fi
 
     cat > "${app_dir}/${BIN_NAME}.desktop" <<EOF
