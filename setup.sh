@@ -133,27 +133,46 @@ setup_system() {
         warn "/dev/kvm not found! Enable AMD-V / Intel VT-x in BIOS/UEFI and ensure the kvm kernel module is loaded."
     fi
 
-    # List DRI render nodes so AMD RX 9070 XT vs NVIDIA RTX 3080 paths are clear.
+    # List DRI render nodes and kernel drivers so AMD / Intel / NVIDIA paths are clear.
     log "Detected GPU render nodes:"
     local found_render=0
+    local found_mesa=0
+    local found_nvidia_prop=0
     for node in /dev/dri/renderD*; do
         [[ -e "${node}" ]] || continue
         found_render=1
-        local name vendor_file vendor label
+        local name vendor_file vendor driver_link driver boot_vga label mode_note
         name="$(basename "${node}")"
         vendor_file="/sys/class/drm/${name}/device/vendor"
         vendor="unknown"
         [[ -r "${vendor_file}" ]] && vendor="$(<"${vendor_file}")"
+        driver_link="$(readlink -f "/sys/class/drm/${name}/device/driver" 2>/dev/null || true)"
+        driver="$(basename "${driver_link:-unknown}")"
+        boot_vga="0"
+        [[ -r "/sys/class/drm/${name}/device/boot_vga" ]] && boot_vga="$(<"/sys/class/drm/${name}/device/boot_vga")"
         case "${vendor}" in
             0x1002) label="AMD" ;;
             0x10de) label="NVIDIA" ;;
             0x8086) label="Intel" ;;
             *)      label="Vendor ${vendor}" ;;
         esac
-        printf '  - %s (%s)\n' "${node}" "${label}"
+        if [[ "${driver}" == "nvidia" ]]; then
+            found_nvidia_prop=1
+            mode_note="proprietary driver — QEMU VirGL/EGL unsupported; 2D D-Bus SHM fallback"
+        else
+            found_mesa=1
+            mode_note="Mesa DRM — zero-copy DMABUF + 3D VirGL ready"
+        fi
+        local primary_tag=""
+        [[ "${boot_vga}" == "1" ]] && primary_tag=", primary"
+        printf '  - %s (%s, driver: %s%s) -> %s\n' "${node}" "${label}" "${driver}" "${primary_tag}" "${mode_note}"
     done
     if [[ "${found_render}" -eq 0 ]]; then
         warn "No /dev/dri/renderD* nodes found. GPU-accelerated DMABUF requires a working DRM driver."
+    elif [[ "${found_mesa}" -eq 1 ]]; then
+        log "${APP_NAME} will automatically select a Mesa GPU render node (AMD/Intel) for zero-copy DMABUF."
+    elif [[ "${found_nvidia_prop}" -eq 1 ]]; then
+        log "${APP_NAME} will automatically default new VMs on this host to D-Bus P2P 2D shared-memory display."
     fi
 
     # Enable and start libvirt (respecting modular virtqemud if already in use).

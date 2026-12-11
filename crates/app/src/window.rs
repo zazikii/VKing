@@ -14,6 +14,8 @@ use gtk4::{
     StackTransitionType, gdk, glib,
 };
 use tracing::{info, warn};
+use vmui_core::capabilities::detect_render_nodes;
+use vmui_core::xml_patch::{parse_vm_config, patch_graphics_3d_gl};
 use vmui_core::{
     APP_NAME, Backend, BackendEvent, LibvirtBackend, VmState, VmStats, VmSummary, format_mib,
     format_rate,
@@ -22,6 +24,14 @@ use vmui_core::{
 use crate::dialogs::{confirm_action, confirm_delete_vm, show_shortcuts_dialog};
 use crate::theme::bind_reduced_motion;
 use crate::vm_list::{StatusPill, VmRowWidgets, sync_vm_list};
+
+#[derive(Clone)]
+struct PendingGpuFix {
+    uuid: String,
+    enable_gl: bool,
+    rendernode: Option<String>,
+    button_label: String,
+}
 
 struct AppState {
     backend: Option<Arc<dyn Backend>>,
@@ -156,6 +166,12 @@ pub fn build_main_window(
     banner_label.set_halign(Align::Start);
     banner_label.set_wrap(true);
     banner_box.append(&banner_label);
+
+    let banner_fix_btn = Button::new();
+    banner_fix_btn.add_css_class("primary-action");
+    banner_fix_btn.set_valign(Align::Center);
+    banner_fix_btn.set_visible(false);
+    banner_box.append(&banner_fix_btn);
 
     let banner_close = Button::with_label("Dismiss");
     banner_close.add_css_class("flat-btn");
@@ -393,10 +409,38 @@ pub fn build_main_window(
         notes_box,
     });
 
+    // Optional one-click recovery payload when QEMU fails EGL/render-node init on an existing VM.
+    let pending_gpu_fix: Rc<RefCell<Option<PendingGpuFix>>> = Rc::new(RefCell::new(None));
+
     let show_error: Rc<dyn Fn(String)> = {
         let b_box = banner_box.downgrade();
         let b_lbl = banner_label.downgrade();
+        let b_fix = banner_fix_btn.downgrade();
+        let pending = Rc::clone(&pending_gpu_fix);
         Rc::new(move |msg: String| {
+            *pending.borrow_mut() = None;
+            if let Some(btn) = b_fix.upgrade() {
+                btn.set_visible(false);
+            }
+            if let (Some(b), Some(l)) = (b_box.upgrade(), b_lbl.upgrade()) {
+                l.set_text(&msg);
+                b.set_visible(true);
+            }
+        })
+    };
+
+    let show_gpu_recovery: Rc<dyn Fn(String, PendingGpuFix)> = {
+        let b_box = banner_box.downgrade();
+        let b_lbl = banner_label.downgrade();
+        let b_fix = banner_fix_btn.downgrade();
+        let pending = Rc::clone(&pending_gpu_fix);
+        Rc::new(move |msg: String, fix: PendingGpuFix| {
+            if let Some(btn) = b_fix.upgrade() {
+                btn.set_label(&fix.button_label);
+                btn.set_sensitive(true);
+                btn.set_visible(true);
+            }
+            *pending.borrow_mut() = Some(fix);
             if let (Some(b), Some(l)) = (b_box.upgrade(), b_lbl.upgrade()) {
                 l.set_text(&msg);
                 b.set_visible(true);
@@ -845,11 +889,73 @@ pub fn build_main_window(
             .connect_clicked(move |_| sw("snapshots"));
     }
 
+    // One-click GPU display recovery button on the error banner (never silent — explicit user click).
+    {
+        let st = Rc::clone(&state);
+        let pending = Rc::clone(&pending_gpu_fix);
+        let err_cb = Rc::clone(&show_error);
+        let sw = Rc::clone(&switch_tab);
+        let b_box = banner_box.downgrade();
+        let b_fix = banner_fix_btn.downgrade();
+        banner_fix_btn.connect_clicked(move |_| {
+            let Some(fix) = pending.borrow().clone() else {
+                return;
+            };
+            let Some(backend) = st.borrow().backend.clone() else {
+                return;
+            };
+            if let Some(btn) = b_fix.upgrade() {
+                btn.set_sensitive(false);
+                btn.set_label("Applying...");
+            }
+            let (tx, rx) = async_channel::bounded(1);
+            std::thread::spawn(move || {
+                let res = (|| -> vmui_core::CoreResult<()> {
+                    let xml = backend
+                        .get_vm_xml(&fix.uuid, true)
+                        .or_else(|_| backend.get_vm_xml(&fix.uuid, false))?;
+                    let patched =
+                        patch_graphics_3d_gl(&xml, fix.enable_gl, fix.rendernode.as_deref())?;
+                    backend.define_vm_xml(&patched, true)?;
+                    backend.start_vm(&fix.uuid)?;
+                    Ok(())
+                })();
+                let _ = tx.send_blocking(res);
+            });
+            let err_cb = Rc::clone(&err_cb);
+            let sw = Rc::clone(&sw);
+            let b_box = b_box.clone();
+            let b_fix = b_fix.clone();
+            let pending = Rc::clone(&pending);
+            glib::spawn_future_local(async move {
+                match rx.recv().await {
+                    Ok(Ok(())) => {
+                        *pending.borrow_mut() = None;
+                        if let Some(btn) = b_fix.upgrade() {
+                            btn.set_visible(false);
+                        }
+                        if let Some(b) = b_box.upgrade() {
+                            b.set_visible(false);
+                        }
+                        sw("screen");
+                    }
+                    Ok(Err(e)) => {
+                        err_cb(format!("Display recovery failed: {e}"));
+                    }
+                    Err(_) => {}
+                }
+            });
+        });
+    }
+
     // Spawn a backend action off the UI thread and surface any error in the banner.
     let run_vm_action = {
         let st = Rc::clone(&state);
         let err_cb = Rc::clone(&show_error);
+        let gpu_rec = Rc::clone(&show_gpu_recovery);
         let b_box = banner_box.downgrade();
+        let b_fix = banner_fix_btn.downgrade();
+        let pending = Rc::clone(&pending_gpu_fix);
         Rc::new(
             move |op: fn(&dyn Backend, &str) -> vmui_core::CoreResult<()>| {
                 let (backend, uuid) = {
@@ -861,29 +967,72 @@ pub fn build_main_window(
                 };
                 let (tx, rx) = async_channel::bounded(1);
                 std::thread::spawn(move || {
-                    let _ = tx.send_blocking(op(backend.as_ref(), &uuid));
+                    let res = op(backend.as_ref(), &uuid);
+                    let recovery = if let Err(ref e) = res {
+                        let msg = e.to_string();
+                        if msg.contains("EGL_NOT_INITIALIZED")
+                            || msg.contains("render node init failed")
+                        {
+                            let nodes = detect_render_nodes();
+                            let current_rn = backend
+                                .get_vm_xml(&uuid, true)
+                                .ok()
+                                .and_then(|x| parse_vm_config(&uuid, &x).ok())
+                                .and_then(|c| c.graphics_rendernode);
+                            let mesa = nodes
+                                .iter()
+                                .filter(|n| n.supports_virgl_dmabuf())
+                                .min_by_key(|n| (!n.is_boot_vga, n.path.clone()));
+                            if let Some(node) = mesa
+                                && current_rn.as_deref()
+                                    != Some(node.path.to_string_lossy().as_ref())
+                            {
+                                let path = node.path.to_string_lossy().to_string();
+                                Some(PendingGpuFix {
+                                    uuid: uuid.clone(),
+                                    enable_gl: true,
+                                    rendernode: Some(path.clone()),
+                                    button_label: format!(
+                                        "Use {} ({path}) & Start",
+                                        node.vendor_name
+                                    ),
+                                })
+                            } else {
+                                Some(PendingGpuFix {
+                                    uuid: uuid.clone(),
+                                    enable_gl: false,
+                                    rendernode: None,
+                                    button_label: "Switch to 2D D-Bus SHM & Start".to_string(),
+                                })
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    let _ = tx.send_blocking((res, recovery));
                 });
                 let err_cb = Rc::clone(&err_cb);
+                let gpu_rec = Rc::clone(&gpu_rec);
                 let b_box = b_box.clone();
+                let b_fix = b_fix.clone();
+                let pending = Rc::clone(&pending);
                 glib::spawn_future_local(async move {
                     match rx.recv().await {
-                        Ok(Ok(())) => {
+                        Ok((Ok(()), _)) => {
+                            *pending.borrow_mut() = None;
+                            if let Some(btn) = b_fix.upgrade() {
+                                btn.set_visible(false);
+                            }
                             if let Some(b) = b_box.upgrade() {
                                 b.set_visible(false);
                             }
                         }
-                        Ok(Err(e)) => {
-                            let msg = e.to_string();
-                            if msg.contains("EGL_NOT_INITIALIZED") {
-                                err_cb(format!(
-                                    "{msg}\nHint: Open Edit → Display & 3D Acceleration, turn off \
-                                     3D Acceleration (or select an AMD/Intel Mesa render node), \
-                                     click Save Display, then Start."
-                                ));
-                            } else {
-                                err_cb(msg);
-                            }
+                        Ok((Err(e), Some(fix))) => {
+                            gpu_rec(e.to_string(), fix);
                         }
+                        Ok((Err(e), None)) => err_cb(e.to_string()),
                         Err(_) => {}
                     }
                 });

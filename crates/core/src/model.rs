@@ -214,6 +214,7 @@ pub struct GpuRenderNode {
     pub vendor_name: String,
     pub vendor_id: String,
     pub driver_name: String,
+    pub is_boot_vga: bool,
 }
 
 impl GpuRenderNode {
@@ -253,9 +254,14 @@ pub struct HostCapabilities {
 }
 
 impl HostCapabilities {
-    /// First detected DRI render node backed by a Mesa-compatible driver (AMD/Intel/etc.).
+    /// Best detected DRI render node backed by a Mesa-compatible driver (AMD/Intel/etc.).
+    /// Prefers the primary desktop GPU (`boot_vga == 1`) among Mesa GPUs so zero-copy
+    /// Wayland DMABUF stays on the same GPU driving the compositor.
     pub fn preferred_gl_render_node(&self) -> Option<&GpuRenderNode> {
-        self.render_nodes.iter().find(|n| n.supports_virgl_dmabuf())
+        self.render_nodes
+            .iter()
+            .filter(|n| n.supports_virgl_dmabuf())
+            .min_by_key(|n| (!n.is_boot_vga, n.path.clone()))
     }
 
     /// True when at least one DRI render node exists, and all of them use the

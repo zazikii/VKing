@@ -360,6 +360,7 @@ mod tests {
                 vendor_name: "AMD GPU".into(),
                 vendor_id: "0x1002".into(),
                 driver_name: "amdgpu".into(),
+                is_boot_vga: true,
             }],
             storage_dir: PathBuf::from("/var/lib/libvirt/images"),
             storage_is_btrfs: false,
@@ -443,6 +444,7 @@ mod tests {
             vendor_name: "NVIDIA GPU".into(),
             vendor_id: "0x10de".into(),
             driver_name: "nvidia".into(),
+            is_boot_vga: true,
         }];
         caps.virtio_gpu_3d = false;
 
@@ -486,12 +488,14 @@ mod tests {
                 vendor_name: "NVIDIA GPU".into(),
                 vendor_id: "0x10de".into(),
                 driver_name: "nvidia".into(),
+                is_boot_vga: true,
             },
             GpuRenderNode {
                 path: PathBuf::from("/dev/dri/renderD129"),
-                vendor_name: "AMD GPU".into(),
-                vendor_id: "0x1002".into(),
-                driver_name: "amdgpu".into(),
+                vendor_name: "Intel GPU".into(),
+                vendor_id: "0x8086".into(),
+                driver_name: "xe".into(),
+                is_boot_vga: false,
             },
         ];
 
@@ -518,5 +522,32 @@ mod tests {
         assert!(out.xml.contains("rendernode='/dev/dri/renderD129'"));
         assert!(out.xml.contains("accel3d='yes'"));
         assert!(out.fallback_notes.is_empty());
+    }
+
+    #[test]
+    fn dual_mesa_gpu_auto_prefers_primary_boot_vga() {
+        let mut caps = full_caps();
+        caps.render_nodes = vec![
+            GpuRenderNode {
+                path: PathBuf::from("/dev/dri/renderD128"),
+                vendor_name: "AMD GPU".into(),
+                vendor_id: "0x1002".into(),
+                driver_name: "amdgpu".into(),
+                is_boot_vga: false,
+            },
+            GpuRenderNode {
+                path: PathBuf::from("/dev/dri/renderD129"),
+                vendor_name: "AMD GPU".into(),
+                vendor_id: "0x1002".into(),
+                driver_name: "amdgpu".into(),
+                is_boot_vga: true,
+            },
+        ];
+        assert_eq!(
+            caps.preferred_gl_render_node()
+                .map(|n| n.path.to_string_lossy().to_string())
+                .as_deref(),
+            Some("/dev/dri/renderD129")
+        );
     }
 }

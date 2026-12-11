@@ -175,6 +175,10 @@ pub fn detect_render_nodes() -> Vec<GpuRenderNode> {
             .ok()
             .and_then(|p| p.file_name().map(|f| f.to_string_lossy().to_string()))
             .unwrap_or_else(|| "unknown".into());
+        let boot_vga_path = format!("/sys/class/drm/{name}/device/boot_vga");
+        let is_boot_vga = std::fs::read_to_string(&boot_vga_path)
+            .map(|s| s.trim() == "1")
+            .unwrap_or(false);
         let vendor_name = match vendor_id.as_str() {
             "0x1002" => "AMD GPU".into(),
             "0x10de" => "NVIDIA GPU".into(),
@@ -186,6 +190,7 @@ pub fn detect_render_nodes() -> Vec<GpuRenderNode> {
             vendor_name,
             vendor_id,
             driver_name,
+            is_boot_vga,
         });
     }
     nodes.sort_by(|a, b| a.path.cmp(&b.path));
