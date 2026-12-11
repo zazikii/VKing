@@ -149,7 +149,36 @@ pub fn run_setup_checks(
         });
     }
 
-    // 6. btrfs copy-on-write check on VM image directory
+    // 6. GPU driver & DMABUF / VirGL readiness
+    if let Some(node) = caps.preferred_gl_render_node() {
+        items.push(SetupCheckItem {
+            id: "gpu_gl",
+            title: "GPU render node (DMABUF / VirGL)",
+            severity: SetupSeverity::Ok,
+            detail: format!(
+                "Zero-copy DMABUF / VirGL ready on {} ({}, driver: {}).",
+                node.path.display(),
+                node.vendor_name,
+                node.driver_name,
+            ),
+            fix_command: None,
+        });
+    } else if caps.has_nvidia_proprietary_only() {
+        items.push(SetupCheckItem {
+            id: "gpu_gl",
+            title: "GPU render node (NVIDIA proprietary driver)",
+            severity: SetupSeverity::Warning,
+            detail: "Only the proprietary NVIDIA driver ('nvidia') was detected. QEMU's GBM/EGL \
+                     render-node init fails with EGL_NOT_INITIALIZED on NVIDIA proprietary drivers, \
+                     so new Linux VMs automatically use the 2D D-Bus shared-memory display instead \
+                     of DMABUF. (If your CPU has an AMD/Intel iGPU, enabling it in BIOS/UEFI \
+                     provides a Mesa render node for zero-copy DMABUF.)"
+                .into(),
+            fix_command: Some("ls -l /dev/dri/by-path/ && lspci -k | grep -A3 -E 'VGA|3D'".into()),
+        });
+    }
+
+    // 7. btrfs copy-on-write check on VM image directory
     if caps.storage_is_btrfs && caps.storage_btrfs_cow_enabled {
         items.push(SetupCheckItem {
             id: "btrfs_cow",

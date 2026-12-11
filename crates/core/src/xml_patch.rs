@@ -83,6 +83,10 @@ pub fn parse_vm_config(uuid: &str, raw_xml: &str) -> CoreResult<VmConfig> {
     let mut networks = Vec::new();
     let mut usb_devices = Vec::new();
     let mut shared_folders = Vec::new();
+    let mut has_dbus_graphics = false;
+    let mut graphics_gl = false;
+    let mut graphics_rendernode = None;
+    let mut video_accel3d = false;
 
     if let Some(devices) = root.children().find(|n| n.has_tag_name("devices")) {
         for child in devices.children().filter(|n| n.is_element()) {
@@ -207,6 +211,30 @@ pub fn parse_vm_config(uuid: &str, raw_xml: &str) -> CoreResult<VmConfig> {
                         });
                     }
                 }
+                "graphics" => {
+                    let gtype = child.attribute("type").unwrap_or("");
+                    if gtype == "dbus" {
+                        has_dbus_graphics = true;
+                    }
+                    if matches!(gtype, "dbus" | "spice" | "egl-headless")
+                        && let Some(gl) = child.children().find(|n| n.has_tag_name("gl"))
+                    {
+                        if gl.attribute("enable") == Some("yes") || gtype == "egl-headless" {
+                            graphics_gl = true;
+                        }
+                        if let Some(rn) = gl.attribute("rendernode") {
+                            graphics_rendernode = Some(rn.to_string());
+                        }
+                    }
+                }
+                "video" => {
+                    if let Some(model) = child.children().find(|n| n.has_tag_name("model"))
+                        && let Some(acc) = model.children().find(|n| n.has_tag_name("acceleration"))
+                        && acc.attribute("accel3d") == Some("yes")
+                    {
+                        video_accel3d = true;
+                    }
+                }
                 _ => {}
             }
         }
@@ -228,6 +256,10 @@ pub fn parse_vm_config(uuid: &str, raw_xml: &str) -> CoreResult<VmConfig> {
         usb_devices,
         shared_folders,
         has_memfd_shared,
+        has_dbus_graphics,
+        graphics_gl,
+        graphics_rendernode,
+        video_accel3d,
         raw_xml: raw_xml.to_string(),
     })
 }
@@ -619,6 +651,124 @@ pub fn add_shared_folder(xml: &str, folder: &SharedFolder) -> CoreResult<String>
     insert_into_devices(&with_memfd, &snippet)
 }
 
+/// Surgically enable or disable OpenGL / VirtIO 3D acceleration (`<gl>`, `blob='on'`,
+/// and `<acceleration accel3d='yes'/>`) while preserving all other XML byte-for-byte.
+pub fn patch_graphics_3d_gl(
+    xml: &str,
+    enable_gl_3d: bool,
+    rendernode: Option<&str>,
+) -> CoreResult<String> {
+    let doc =
+        roxmltree::Document::parse(xml).map_err(|e| CoreError::Xml(format!("invalid XML: {e}")))?;
+    let devices = doc
+        .root_element()
+        .children()
+        .find(|n| n.has_tag_name("devices"))
+        .ok_or_else(|| CoreError::Xml("missing <devices> element".into()))?;
+
+    let mut splices: Vec<(Range<usize>, String)> = Vec::new();
+    let rn_attr = match rendernode {
+        Some(rn) if !rn.trim().is_empty() => format!(" rendernode='{}'", xml_escape(rn.trim())),
+        _ => String::new(),
+    };
+
+    // 1. Patch `<graphics type='dbus'|'spice'>` `<gl .../>` child.
+    let graphics_node = devices
+        .children()
+        .find(|n| n.has_tag_name("graphics") && n.attribute("type") == Some("dbus"))
+        .or_else(|| {
+            devices
+                .children()
+                .find(|n| n.has_tag_name("graphics") && n.attribute("type") == Some("spice"))
+        });
+
+    if let Some(gfx) = graphics_node {
+        let gl_child = gfx.children().find(|n| n.has_tag_name("gl"));
+        if enable_gl_3d {
+            let gl_tag = format!("<gl enable='yes'{rn_attr}/>");
+            if let Some(gl) = gl_child {
+                splices.push((gl.range(), gl_tag));
+            } else {
+                let slice = &xml[gfx.range()];
+                if let Some(prefix) = slice.strip_suffix("/>") {
+                    let replacement = format!("{prefix}>\n      {gl_tag}\n    </graphics>");
+                    splices.push((gfx.range(), replacement));
+                } else if let Some(close_rel) = slice.rfind("</graphics>") {
+                    let pos = gfx.range().start + close_rel;
+                    splices.push((pos..pos, format!("  {gl_tag}\n    ")));
+                }
+            }
+        } else if let Some(gl) = gl_child {
+            splices.push((expand_line_range(xml, gl.range()), String::new()));
+        }
+    }
+
+    // 2. Patch primary `<video><model ...>` (`blob='on'` + `<acceleration accel3d='yes'/>`).
+    let video_node = devices
+        .children()
+        .find(|n| {
+            n.has_tag_name("video")
+                && n.children()
+                    .find(|c| c.has_tag_name("model"))
+                    .and_then(|m| m.attribute("primary"))
+                    == Some("yes")
+        })
+        .or_else(|| devices.children().find(|n| n.has_tag_name("video")));
+
+    if let Some(video) = video_node
+        && let Some(model) = video.children().find(|n| n.has_tag_name("model"))
+    {
+        let mut attrs: Vec<(String, String)> = model
+            .attributes()
+            .filter(|a| a.name() != "blob")
+            .map(|a| (a.name().to_string(), a.value().to_string()))
+            .collect();
+
+        if enable_gl_3d {
+            if let Some(t) = attrs.iter_mut().find(|(k, _)| k == "type") {
+                if t.1 != "virtio" {
+                    t.1 = "virtio".into();
+                }
+            } else {
+                attrs.insert(0, ("type".into(), "virtio".into()));
+            }
+            attrs.push(("blob".into(), "on".into()));
+        }
+
+        let attr_str: String = attrs
+            .iter()
+            .map(|(k, v)| format!(" {k}='{}'", xml_escape(v)))
+            .collect();
+
+        let other_children: Vec<&str> = model
+            .children()
+            .filter(|c| c.is_element() && !c.has_tag_name("acceleration"))
+            .map(|c| &xml[c.range()])
+            .collect();
+
+        let replacement = if enable_gl_3d {
+            let mut inner = String::new();
+            for c in &other_children {
+                inner.push_str(&format!("        {c}\n"));
+            }
+            inner.push_str("        <acceleration accel3d='yes'/>\n");
+            format!("<model{attr_str}>\n{inner}      </model>")
+        } else if other_children.is_empty() {
+            format!("<model{attr_str}/>")
+        } else {
+            let mut inner = String::new();
+            for c in &other_children {
+                inner.push_str(&format!("        {c}\n"));
+            }
+            format!("<model{attr_str}>\n{inner}      </model>")
+        };
+
+        splices.push((model.range(), replacement));
+    }
+
+    Ok(apply_splices(xml, splices))
+}
+
 /// Remove a `<filesystem>` matching `target_tag`.
 pub fn remove_shared_folder(xml: &str, target_tag: &str) -> CoreResult<String> {
     let doc =
@@ -809,5 +959,53 @@ mod tests {
             cfg.disks[1].source_path.as_deref(),
             Some("/isos/cachyos.iso")
         );
+    }
+
+    #[test]
+    fn surgical_graphics_3d_toggle_preserves_pci_and_comments() {
+        let base = r#"<domain type='kvm'>
+  <!-- keep me -->
+  <name>test-gpu</name>
+  <memory unit='MiB'>4096</memory>
+  <vcpu>4</vcpu>
+  <os><type arch='x86_64' machine='q35'>hvm</type></os>
+  <devices>
+    <graphics type='dbus' p2p='yes'>
+      <gl enable='yes' rendernode='/dev/dri/renderD128'/>
+    </graphics>
+    <video>
+      <model type='virtio' heads='1' primary='yes' blob='on'>
+        <acceleration accel3d='yes'/>
+      </model>
+      <address type='pci' domain='0x0000' bus='0x00' slot='0x01' function='0x0'/>
+    </video>
+  </devices>
+</domain>
+"#;
+        let off = patch_graphics_3d_gl(base, false, None).unwrap();
+        validate_xml_syntax(&off).expect("valid XML after turning 3D off");
+        assert!(off.contains("<!-- keep me -->"));
+        assert!(off.contains(
+            "<address type='pci' domain='0x0000' bus='0x00' slot='0x01' function='0x0'/>"
+        ));
+        assert!(!off.contains("<gl "));
+        assert!(!off.contains("blob='on'"));
+        assert!(!off.contains("accel3d='yes'"));
+        let cfg_off = parse_vm_config("u", &off).unwrap();
+        assert!(cfg_off.has_dbus_graphics);
+        assert!(!cfg_off.graphics_gl);
+        assert!(!cfg_off.video_accel3d);
+
+        let on = patch_graphics_3d_gl(&off, true, Some("/dev/dri/renderD129")).unwrap();
+        validate_xml_syntax(&on).expect("valid XML after turning 3D back on");
+        let cfg_on = parse_vm_config("u", &on).unwrap();
+        assert!(cfg_on.graphics_gl);
+        assert!(cfg_on.video_accel3d);
+        assert_eq!(
+            cfg_on.graphics_rendernode.as_deref(),
+            Some("/dev/dri/renderD129")
+        );
+        assert!(on.contains("blob='on'"));
+        assert!(on.contains("<!-- keep me -->"));
     }
 }

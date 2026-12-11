@@ -199,10 +199,40 @@ pub fn open_create_vm_wizard(
     caps_summary.set_wrap(true);
     step3.append(&caps_summary);
 
+    let gpu_driver_warn = Label::new(None);
+    gpu_driver_warn.add_css_class("warn-banner");
+    gpu_driver_warn.set_halign(Align::Fill);
+    gpu_driver_warn.set_xalign(0.0);
+    gpu_driver_warn.set_wrap(true);
+    gpu_driver_warn.set_visible(false);
+    step3.append(&gpu_driver_warn);
+
+    let gl_row = GtkBox::new(Orientation::Horizontal, 10);
+    let gl_txt = GtkBox::new(Orientation::Vertical, 2);
+    gl_txt.set_hexpand(true);
+    let gl_title = Label::new(Some("3D Acceleration (VirGL / DMABUF)"));
+    gl_title.add_css_class("heading-md");
+    gl_title.set_halign(Align::Start);
+    let gl_desc = Label::new(Some(
+        "Zero-copy GPU frames on AMD/Intel Mesa. Off uses 2D D-Bus shared-memory display.",
+    ));
+    gl_desc.add_css_class("text-secondary");
+    gl_desc.set_halign(Align::Start);
+    gl_desc.set_wrap(true);
+    gl_txt.append(&gl_title);
+    gl_txt.append(&gl_desc);
+
+    let accel3d_switch = Switch::new();
+    accel3d_switch.set_valign(Align::Center);
+    accel3d_switch.set_active(true);
+    gl_row.append(&gl_txt);
+    gl_row.append(&accel3d_switch);
+    step3.append(&gl_row);
+
     let gpu_lbl = Label::new(Some("Host GPU render node (for GL / DMABUF)"));
     gpu_lbl.add_css_class("heading-md");
     gpu_lbl.set_halign(Align::Start);
-    let gpu_model = StringList::new(&["Auto (libvirt default)"]);
+    let gpu_model = StringList::new(&["Auto (prefer Mesa GPU)"]);
     let gpu_dd = DropDown::new(Some(gpu_model.clone()), gtk4::Expression::NONE);
     gpu_dd.set_halign(Align::Start);
     let gpu_paths: Rc<RefCell<Vec<Option<String>>>> = Rc::new(RefCell::new(vec![None]));
@@ -333,14 +363,22 @@ pub fn open_create_vm_wizard(
         });
     }
 
-    // OS selection updates Windows 11 defaults & Venus switch
+    // OS selection updates Windows 11 defaults, 3D switch & Venus switch
     {
         let win_box_w = win_box.downgrade();
         let ram_w = ram_spin.downgrade();
         let disk_w = disk_spin.downgrade();
+        let accel3d_w = accel3d_switch.downgrade();
+        let gpu_dd_w = gpu_dd.downgrade();
         let venus_w = venus_switch.downgrade();
+        let caps_st = Rc::clone(&caps_state);
         os_dd.connect_selected_notify(move |dd| {
             let is_win = dd.selected() == 1;
+            let host_supports_3d = caps_st
+                .borrow()
+                .as_ref()
+                .map(|c| c.virtio_gpu_3d && c.virtio_gpu_blob)
+                .unwrap_or(true);
             if let Some(wb) = win_box_w.upgrade() {
                 wb.set_visible(is_win);
             }
@@ -350,11 +388,43 @@ pub fn open_create_vm_wizard(
             if let Some(d) = disk_w.upgrade() {
                 d.set_value(if is_win { 64.0 } else { 40.0 });
             }
-            if let Some(vs) = venus_w.upgrade() {
+            if let Some(a3) = accel3d_w.upgrade() {
                 if is_win {
+                    a3.set_active(false);
+                    a3.set_sensitive(false);
+                } else {
+                    a3.set_sensitive(true);
+                    a3.set_active(host_supports_3d);
+                }
+            }
+            if let Some(gd) = gpu_dd_w.upgrade() {
+                gd.set_sensitive(!is_win && host_supports_3d);
+            }
+            if let Some(vs) = venus_w.upgrade() {
+                if is_win || !host_supports_3d {
                     vs.set_active(false);
                 }
-                vs.set_sensitive(!is_win);
+                vs.set_sensitive(!is_win && host_supports_3d);
+            }
+        });
+    }
+
+    // 3D acceleration switch gates render node dropdown & Venus switch
+    {
+        let gpu_dd_w = gpu_dd.downgrade();
+        let venus_w = venus_switch.downgrade();
+        let os_dd_w = os_dd.downgrade();
+        accel3d_switch.connect_active_notify(move |sw| {
+            let on = sw.is_active();
+            let is_linux = os_dd_w.upgrade().is_none_or(|dd| dd.selected() == 0);
+            if let Some(gd) = gpu_dd_w.upgrade() {
+                gd.set_sensitive(on && is_linux);
+            }
+            if let Some(vs) = venus_w.upgrade() {
+                if !on {
+                    vs.set_active(false);
+                }
+                vs.set_sensitive(on && is_linux);
             }
         });
     }
@@ -363,6 +433,11 @@ pub fn open_create_vm_wizard(
     {
         let caps_st = Rc::clone(&caps_state);
         let caps_lbl_w = caps_summary.downgrade();
+        let gpu_warn_w = gpu_driver_warn.downgrade();
+        let accel3d_w = accel3d_switch.downgrade();
+        let gpu_dd_w = gpu_dd.downgrade();
+        let venus_w = venus_switch.downgrade();
+        let os_dd_w = os_dd.downgrade();
         let btrfs_w = btrfs_box.downgrade();
         let vcpu_w = vcpu_spin.downgrade();
         let gpu_paths_rc = Rc::clone(&gpu_paths);
@@ -379,10 +454,44 @@ pub fn open_create_vm_wizard(
                 bb.set_visible(caps.storage_is_btrfs && caps.storage_btrfs_cow_enabled);
             }
             for node in &caps.render_nodes {
-                gpu_model.append(&format!("{} ({})", node.path.display(), node.vendor_name));
+                gpu_model.append(&format!(
+                    "{} — {} ({})",
+                    node.path.display(),
+                    node.vendor_name,
+                    node.driver_name
+                ));
                 gpu_paths_rc
                     .borrow_mut()
                     .push(Some(node.path.to_string_lossy().to_string()));
+            }
+            let is_linux = os_dd_w.upgrade().is_none_or(|dd| dd.selected() == 0);
+            let can_3d = caps.virtio_gpu_3d && caps.virtio_gpu_blob;
+            if is_linux {
+                if let Some(a3) = accel3d_w.upgrade() {
+                    a3.set_active(can_3d);
+                }
+                if let Some(gd) = gpu_dd_w.upgrade() {
+                    gd.set_sensitive(can_3d);
+                }
+                if let Some(vs) = venus_w.upgrade() {
+                    if !can_3d {
+                        vs.set_active(false);
+                    }
+                    vs.set_sensitive(can_3d);
+                }
+            }
+            if let Some(gw) = gpu_warn_w.upgrade() {
+                if caps.has_nvidia_proprietary_only() {
+                    gw.set_text(
+                        "Proprietary NVIDIA driver ('nvidia') detected: QEMU VirGL/EGL \
+                         render-node init fails with EGL_NOT_INITIALIZED. 3D Acceleration \
+                         has been defaulted to Off so new VMs run reliably via 2D D-Bus \
+                         shared-memory display.",
+                    );
+                    gw.set_visible(true);
+                } else {
+                    gw.set_visible(false);
+                }
             }
             if let Some(lbl) = caps_lbl_w.upgrade() {
                 lbl.set_text(&format!(
@@ -409,6 +518,7 @@ pub fn open_create_vm_wizard(
         let vcpu_spin = vcpu_spin.clone();
         let ram_spin = ram_spin.clone();
         let disk_spin = disk_spin.clone();
+        let accel3d_switch = accel3d_switch.clone();
         let venus_switch = venus_switch.clone();
         let gpu_dd = gpu_dd.clone();
         let gpu_paths = Rc::clone(&gpu_paths);
@@ -432,6 +542,7 @@ pub fn open_create_vm_wizard(
                 .as_ref()
                 .map(|c| c.storage_dir.clone())
                 .unwrap_or_else(|| PathBuf::from(vmui_core::capabilities::DEFAULT_STORAGE_DIR));
+            let enable_3d = os == GuestOs::Linux && accel3d_switch.is_active();
             CreateVmSpec {
                 name: name_entry.text().trim().to_string(),
                 os,
@@ -441,7 +552,8 @@ pub fn open_create_vm_wizard(
                 memory_mib: ram_spin.value_as_int().max(512) as u64,
                 disk_size_gib: disk_spin.value_as_int().max(10) as u64,
                 storage_dir,
-                enable_venus_experimental: os == GuestOs::Linux && venus_switch.is_active(),
+                enable_3d_accel: enable_3d,
+                enable_venus_experimental: enable_3d && venus_switch.is_active(),
                 rendernode,
                 start_immediately: start_check.is_active(),
             }
@@ -492,6 +604,13 @@ pub fn open_create_vm_wizard(
                     .unwrap_or_else(|| probe_host_capabilities(None));
                 let preview_disk = spec.storage_dir.join(format!("{}.qcow2", spec.name));
                 let generated = build_new_vm_xml(&spec, &preview_disk, &caps);
+                let display_summary = if generated.xml.contains("<gl enable='yes'") {
+                    "D-Bus P2P + GL/3D (DMABUF)"
+                } else if generated.xml.contains("<graphics type='dbus'") {
+                    "D-Bus P2P (2D shared memory)"
+                } else {
+                    "Local VNC"
+                };
                 if let Some(r) = review_w.upgrade() {
                     r.set_text(&format!(
                         "Name:     {}\n\
@@ -500,6 +619,7 @@ pub fn open_create_vm_wizard(
                          CPU/RAM:  {} vCPU (host-passthrough), {} MiB (memfd shared)\n\
                          Disk:     {} GiB qcow2 (virtio + dedicated iothread, cache=none, discard=unmap)\n\
                          Network:  default (virtio, {} queue(s))\n\
+                         Display:  {}\n\
                          Venus:    {}",
                         spec.name,
                         spec.os.label(),
@@ -508,6 +628,7 @@ pub fn open_create_vm_wizard(
                         spec.memory_mib,
                         spec.disk_size_gib,
                         spec.vcpus.clamp(1, 8),
+                        display_summary,
                         if spec.enable_venus_experimental {
                             "Enabled (experimental <qemu:override>)"
                         } else {

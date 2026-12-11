@@ -849,6 +849,7 @@ pub fn build_main_window(
     let run_vm_action = {
         let st = Rc::clone(&state);
         let err_cb = Rc::clone(&show_error);
+        let b_box = banner_box.downgrade();
         Rc::new(
             move |op: fn(&dyn Backend, &str) -> vmui_core::CoreResult<()>| {
                 let (backend, uuid) = {
@@ -863,9 +864,27 @@ pub fn build_main_window(
                     let _ = tx.send_blocking(op(backend.as_ref(), &uuid));
                 });
                 let err_cb = Rc::clone(&err_cb);
+                let b_box = b_box.clone();
                 glib::spawn_future_local(async move {
-                    if let Ok(Err(e)) = rx.recv().await {
-                        err_cb(e.to_string());
+                    match rx.recv().await {
+                        Ok(Ok(())) => {
+                            if let Some(b) = b_box.upgrade() {
+                                b.set_visible(false);
+                            }
+                        }
+                        Ok(Err(e)) => {
+                            let msg = e.to_string();
+                            if msg.contains("EGL_NOT_INITIALIZED") {
+                                err_cb(format!(
+                                    "{msg}\nHint: Open Edit → Display & 3D Acceleration, turn off \
+                                     3D Acceleration (or select an AMD/Intel Mesa render node), \
+                                     click Save Display, then Start."
+                                ));
+                            } else {
+                                err_cb(msg);
+                            }
+                        }
+                        Err(_) => {}
                     }
                 });
             },

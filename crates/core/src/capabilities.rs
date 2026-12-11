@@ -45,8 +45,9 @@ pub fn probe_host_capabilities(backend: Option<&dyn Backend>) -> HostCapabilitie
     caps.storage_is_btrfs = is_btrfs;
     caps.storage_btrfs_cow_enabled = cow_enabled;
 
-    // Require at least one host DRI render node for host-side GL/3D acceleration.
-    if caps.render_nodes.is_empty() {
+    // Require at least one Mesa-compatible DRI render node for default host-side GL/3D acceleration.
+    // Proprietary NVIDIA (`nvidia`) fails QEMU's GBM/EGL render-node init with EGL_NOT_INITIALIZED.
+    if caps.preferred_gl_render_node().is_none() {
         caps.virtio_gpu_3d = false;
     }
 
@@ -169,6 +170,11 @@ pub fn detect_render_nodes() -> Vec<GpuRenderNode> {
         let vendor_id = std::fs::read_to_string(&vendor_path)
             .map(|s| s.trim().to_string())
             .unwrap_or_else(|_| "unknown".into());
+        let driver_path = format!("/sys/class/drm/{name}/device/driver");
+        let driver_name = std::fs::read_link(&driver_path)
+            .ok()
+            .and_then(|p| p.file_name().map(|f| f.to_string_lossy().to_string()))
+            .unwrap_or_else(|| "unknown".into());
         let vendor_name = match vendor_id.as_str() {
             "0x1002" => "AMD GPU".into(),
             "0x10de" => "NVIDIA GPU".into(),
@@ -179,6 +185,7 @@ pub fn detect_render_nodes() -> Vec<GpuRenderNode> {
             path: entry.path(),
             vendor_name,
             vendor_id,
+            driver_name,
         });
     }
     nodes.sort_by(|a, b| a.path.cmp(&b.path));

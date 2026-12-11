@@ -74,16 +74,52 @@ pub fn build_new_vm_xml(
         "native"
     };
 
-    // Graphics & Video (D-Bus P2P + GL + VirtIO 3D/blob for Linux; 2D for Windows 11)
+    // Graphics & Video (D-Bus P2P + GL + VirtIO 3D/blob for Linux on Mesa GPUs; 2D SHM fallback for
+    // Windows 11 or proprietary NVIDIA drivers where QEMU's GBM/EGL render-node init fails).
+    let effective_rendernode: Option<String> = match &spec.rendernode {
+        Some(node) if !node.is_empty() => Some(node.clone()),
+        _ => caps
+            .preferred_gl_render_node()
+            .map(|n| n.path.to_string_lossy().to_string()),
+    };
+
+    let selected_node_is_nvidia_prop = effective_rendernode.as_deref().is_some_and(|path| {
+        caps.render_nodes
+            .iter()
+            .any(|n| n.path.to_string_lossy() == path && n.is_nvidia_proprietary())
+    });
+
     let use_gl_3d = spec.os == GuestOs::Linux
+        && spec.enable_3d_accel
         && caps.dbus_graphics
-        && caps.virtio_gpu_3d
-        && caps.virtio_gpu_blob;
+        && caps.virtio_gpu_blob
+        && (caps.virtio_gpu_3d || spec.rendernode.is_some());
     let use_venus = use_gl_3d && spec.enable_venus_experimental;
 
     if spec.os == GuestOs::Linux && !use_gl_3d {
+        if caps.has_nvidia_proprietary_only() {
+            notes.push(
+                "Host GPU uses the proprietary NVIDIA driver (nvidia), where QEMU VirGL/EGL \
+                 render-node init fails (EGL_NOT_INITIALIZED): using 2D D-Bus shared-memory \
+                 display instead of DMABUF."
+                    .into(),
+            );
+        } else if !spec.enable_3d_accel {
+            notes.push(
+                "3D acceleration disabled: using 2D D-Bus shared-memory display instead of DMABUF."
+                    .into(),
+            );
+        } else {
+            notes.push(
+                "VirtIO-GPU 3D/blob or D-Bus GL unavailable on host: fell back to 2D display."
+                    .into(),
+            );
+        }
+    } else if use_gl_3d && selected_node_is_nvidia_prop {
         notes.push(
-            "VirtIO-GPU 3D/blob or D-Bus GL unavailable on host: fell back to 2D display.".into(),
+            "Selected render node uses the proprietary NVIDIA driver (nvidia): QEMU may fail \
+             with EGL_NOT_INITIALIZED; disable 3D Acceleration in Edit if startup fails."
+                .into(),
         );
     }
     if spec.os == GuestOs::Windows11 {
@@ -96,7 +132,7 @@ pub fn build_new_vm_xml(
         notes.push("Vulkan Venus (experimental) skipped because 3D/blob GL is not active.".into());
     }
 
-    let rendernode_attr = match &spec.rendernode {
+    let rendernode_attr = match &effective_rendernode {
         Some(node) if !node.is_empty() => format!(" rendernode='{}'", xml_escape(node)),
         _ => String::new(),
     };
@@ -323,6 +359,7 @@ mod tests {
                 path: PathBuf::from("/dev/dri/renderD128"),
                 vendor_name: "AMD GPU".into(),
                 vendor_id: "0x1002".into(),
+                driver_name: "amdgpu".into(),
             }],
             storage_dir: PathBuf::from("/var/lib/libvirt/images"),
             storage_is_btrfs: false,
@@ -341,6 +378,7 @@ mod tests {
             memory_mib: 4096,
             disk_size_gib: 40,
             storage_dir: PathBuf::from("/var/lib/libvirt/images"),
+            enable_3d_accel: true,
             enable_venus_experimental: true,
             rendernode: Some("/dev/dri/renderD128".into()),
             start_immediately: true,
@@ -374,6 +412,7 @@ mod tests {
             memory_mib: 8192,
             disk_size_gib: 64,
             storage_dir: PathBuf::from("/var/lib/libvirt/images"),
+            enable_3d_accel: false,
             enable_venus_experimental: false,
             rendernode: None,
             start_immediately: true,
@@ -394,5 +433,90 @@ mod tests {
                 .iter()
                 .any(|n| n.contains("3D acceleration is disabled"))
         );
+    }
+
+    #[test]
+    fn nvidia_proprietary_only_falls_back_explicitly_to_dbus_2d_shm() {
+        let mut caps = full_caps();
+        caps.render_nodes = vec![GpuRenderNode {
+            path: PathBuf::from("/dev/dri/renderD128"),
+            vendor_name: "NVIDIA GPU".into(),
+            vendor_id: "0x10de".into(),
+            driver_name: "nvidia".into(),
+        }];
+        caps.virtio_gpu_3d = false;
+
+        let spec = CreateVmSpec {
+            name: "vmui-test-nvidia".into(),
+            os: GuestOs::Linux,
+            iso_path: PathBuf::from("/isos/ubuntu.iso"),
+            virtio_win_iso: None,
+            vcpus: 4,
+            memory_mib: 4096,
+            disk_size_gib: 40,
+            storage_dir: PathBuf::from("/var/lib/libvirt/images"),
+            enable_3d_accel: false,
+            enable_venus_experimental: false,
+            rendernode: None,
+            start_immediately: true,
+        };
+        let out = build_new_vm_xml(
+            &spec,
+            Path::new("/var/lib/libvirt/images/vmui-test-nvidia.qcow2"),
+            &caps,
+        );
+        validate_xml_syntax(&out.xml).expect("valid XML");
+        assert!(out.xml.contains("<graphics type='dbus' p2p='yes'>"));
+        assert!(!out.xml.contains("<gl "));
+        assert!(!out.xml.contains("accel3d='yes'"));
+        assert!(!out.xml.contains("blob='on'"));
+        assert!(
+            out.fallback_notes
+                .iter()
+                .any(|n| n.contains("proprietary NVIDIA driver"))
+        );
+    }
+
+    #[test]
+    fn dual_gpu_auto_prefers_mesa_render_node_over_nvidia() {
+        let mut caps = full_caps();
+        caps.render_nodes = vec![
+            GpuRenderNode {
+                path: PathBuf::from("/dev/dri/renderD128"),
+                vendor_name: "NVIDIA GPU".into(),
+                vendor_id: "0x10de".into(),
+                driver_name: "nvidia".into(),
+            },
+            GpuRenderNode {
+                path: PathBuf::from("/dev/dri/renderD129"),
+                vendor_name: "AMD GPU".into(),
+                vendor_id: "0x1002".into(),
+                driver_name: "amdgpu".into(),
+            },
+        ];
+
+        let spec = CreateVmSpec {
+            name: "vmui-test-dual".into(),
+            os: GuestOs::Linux,
+            iso_path: PathBuf::from("/isos/cachyos.iso"),
+            virtio_win_iso: None,
+            vcpus: 4,
+            memory_mib: 4096,
+            disk_size_gib: 40,
+            storage_dir: PathBuf::from("/var/lib/libvirt/images"),
+            enable_3d_accel: true,
+            enable_venus_experimental: false,
+            rendernode: None,
+            start_immediately: true,
+        };
+        let out = build_new_vm_xml(
+            &spec,
+            Path::new("/var/lib/libvirt/images/vmui-test-dual.qcow2"),
+            &caps,
+        );
+        validate_xml_syntax(&out.xml).expect("valid XML");
+        assert!(out.xml.contains("rendernode='/dev/dri/renderD129'"));
+        assert!(out.xml.contains("accel3d='yes'"));
+        assert!(out.fallback_notes.is_empty());
     }
 }

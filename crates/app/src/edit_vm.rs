@@ -10,12 +10,13 @@ use gtk4::{
     Align, Box as GtkBox, Button, DropDown, Entry, FileDialog, Label, Orientation, ScrolledWindow,
     SpinButton, StringList, Switch, TextView, Window, glib,
 };
+use vmui_core::capabilities::detect_render_nodes;
 use vmui_core::xml_patch::{
     add_disk, add_shared_folder, parse_vm_config, patch_boot_order, patch_cdrom_iso,
-    patch_memory_mib, patch_network, patch_vcpus, remove_disk, remove_shared_folder,
-    toggle_usb_hostdev, validate_xml_syntax,
+    patch_graphics_3d_gl, patch_memory_mib, patch_network, patch_vcpus, remove_disk,
+    remove_shared_folder, toggle_usb_hostdev, validate_xml_syntax,
 };
-use vmui_core::{Backend, DiskDevice, SharedFolder, UsbHostDevice, VmConfig};
+use vmui_core::{Backend, DiskDevice, GpuRenderNode, SharedFolder, UsbHostDevice, VmConfig};
 
 /// Populate `host` with the Edit VM panel for `uuid`. All libvirt I/O happens off the UI thread.
 pub fn populate_edit_panel(
@@ -45,13 +46,14 @@ pub fn populate_edit_panel(
             .list_networks()
             .unwrap_or_else(|_| vec!["default".into()]);
         let host_usb = backend_bg.list_host_usb_devices().unwrap_or_default();
-        let _ = tx.send_blocking((xml_res, nets, host_usb));
+        let render_nodes = detect_render_nodes();
+        let _ = tx.send_blocking((xml_res, nets, host_usb, render_nodes));
     });
 
     let host_weak = host.downgrade();
     let parent_weak = parent.downgrade();
     glib::spawn_future_local(async move {
-        let Ok((xml_res, networks, host_usb)) = rx.recv().await else {
+        let Ok((xml_res, networks, host_usb, render_nodes)) = rx.recv().await else {
             return;
         };
         let Some(host) = host_weak.upgrade() else {
@@ -81,7 +83,15 @@ pub fn populate_edit_panel(
         };
 
         build_editor_ui(
-            &host, &parent, backend, uuid, cfg, networks, host_usb, on_error,
+            &host,
+            &parent,
+            backend,
+            uuid,
+            cfg,
+            networks,
+            host_usb,
+            render_nodes,
+            on_error,
         );
     });
 }
@@ -95,6 +105,7 @@ fn build_editor_ui(
     cfg: VmConfig,
     available_networks: Vec<String>,
     host_usb: Vec<UsbHostDevice>,
+    render_nodes: Vec<GpuRenderNode>,
     on_error: Rc<dyn Fn(String)>,
 ) {
     let current_xml = Rc::new(RefCell::new(cfg.raw_xml.clone()));
@@ -235,6 +246,114 @@ fn build_editor_ui(
     cpu_row.append(&save_cpu_btn);
     cpu_card.append(&cpu_row);
     content.append(&cpu_card);
+
+    // =========================================================================
+    // 1b. Display & 3D Acceleration card
+    // =========================================================================
+    let disp_card = section_card("Display & 3D Acceleration");
+    let nvidia_prop_only = !render_nodes.is_empty()
+        && render_nodes
+            .iter()
+            .all(GpuRenderNode::is_nvidia_proprietary);
+
+    if nvidia_prop_only {
+        let nv_warn = Label::new(Some(
+            "Proprietary NVIDIA driver ('nvidia') detected on this host. QEMU VirGL/EGL \
+             render-node init fails with EGL_NOT_INITIALIZED on NVIDIA proprietary drivers — \
+             turn off 3D Acceleration and click Save Display to use 2D D-Bus shared memory.",
+        ));
+        nv_warn.add_css_class("warn-banner");
+        nv_warn.set_halign(Align::Fill);
+        nv_warn.set_xalign(0.0);
+        nv_warn.set_wrap(true);
+        disp_card.append(&nv_warn);
+    }
+
+    let disp_row = GtkBox::new(Orientation::Horizontal, 12);
+    let gl_lbl = Label::new(Some("3D Acceleration (GL / DMABUF)"));
+    gl_lbl.add_css_class("text-secondary");
+    let gl_switch = Switch::new();
+    gl_switch.set_valign(Align::Center);
+    gl_switch.set_active(cfg.graphics_gl || cfg.video_accel3d);
+
+    let rn_lbl = Label::new(Some("Render node"));
+    rn_lbl.add_css_class("text-secondary");
+    let rn_model = StringList::new(&["Auto"]);
+    let mut rn_paths: Vec<Option<String>> = vec![None];
+    let mut selected_rn_idx = 0u32;
+    for node in &render_nodes {
+        let p = node.path.to_string_lossy().to_string();
+        rn_model.append(&format!(
+            "{} — {} ({})",
+            node.path.display(),
+            node.vendor_name,
+            node.driver_name
+        ));
+        if cfg.graphics_rendernode.as_deref() == Some(p.as_str()) {
+            selected_rn_idx = rn_paths.len() as u32;
+        }
+        rn_paths.push(Some(p));
+    }
+    if let Some(existing_rn) = &cfg.graphics_rendernode
+        && selected_rn_idx == 0
+    {
+        rn_model.append(existing_rn);
+        selected_rn_idx = rn_paths.len() as u32;
+        rn_paths.push(Some(existing_rn.clone()));
+    }
+    let rn_dd = DropDown::new(Some(rn_model), gtk4::Expression::NONE);
+    rn_dd.set_selected(selected_rn_idx);
+    rn_dd.set_sensitive(gl_switch.is_active());
+    let rn_paths = Rc::new(rn_paths);
+
+    {
+        let rn_dd_w = rn_dd.downgrade();
+        gl_switch.connect_active_notify(move |sw| {
+            if let Some(dd) = rn_dd_w.upgrade() {
+                dd.set_sensitive(sw.is_active());
+            }
+        });
+    }
+
+    let save_disp_btn = Button::with_label("Save Display");
+    save_disp_btn.add_css_class("primary-action");
+    {
+        let cur = Rc::clone(&current_xml);
+        let apply = Rc::clone(&apply_xml);
+        let err_cb = Rc::clone(&on_error);
+        let gl_sw = gl_switch.clone();
+        let rn_dd = rn_dd.clone();
+        let rn_paths = Rc::clone(&rn_paths);
+        save_disp_btn.connect_clicked(move |_| {
+            let enable = gl_sw.is_active();
+            let chosen_rn = if enable {
+                rn_paths.get(rn_dd.selected() as usize).cloned().flatten()
+            } else {
+                None
+            };
+            match patch_graphics_3d_gl(&cur.borrow(), enable, chosen_rn.as_deref()) {
+                Ok(patched) => {
+                    let msg = if enable {
+                        "Saved display settings (3D GL / DMABUF enabled — applies on next boot)."
+                            .to_string()
+                    } else {
+                        "Saved display settings (2D D-Bus shared memory — click Start to boot)."
+                            .to_string()
+                    };
+                    apply(patched, msg, false);
+                }
+                Err(e) => err_cb(e.to_string()),
+            }
+        });
+    }
+
+    disp_row.append(&gl_lbl);
+    disp_row.append(&gl_switch);
+    disp_row.append(&rn_lbl);
+    disp_row.append(&rn_dd);
+    disp_row.append(&save_disp_btn);
+    disp_card.append(&disp_row);
+    content.append(&disp_card);
 
     // =========================================================================
     // 2. Disks & Optical Drives card

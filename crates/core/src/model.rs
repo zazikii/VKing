@@ -159,6 +159,10 @@ pub struct VmConfig {
     pub usb_devices: Vec<UsbHostDevice>,
     pub shared_folders: Vec<SharedFolder>,
     pub has_memfd_shared: bool,
+    pub has_dbus_graphics: bool,
+    pub graphics_gl: bool,
+    pub graphics_rendernode: Option<String>,
+    pub video_accel3d: bool,
     pub raw_xml: String,
 }
 
@@ -198,6 +202,7 @@ pub struct CreateVmSpec {
     pub memory_mib: u64,
     pub disk_size_gib: u64,
     pub storage_dir: PathBuf,
+    pub enable_3d_accel: bool,
     pub enable_venus_experimental: bool,
     pub rendernode: Option<String>,
     pub start_immediately: bool,
@@ -208,6 +213,22 @@ pub struct GpuRenderNode {
     pub path: PathBuf,
     pub vendor_name: String,
     pub vendor_id: String,
+    pub driver_name: String,
+}
+
+impl GpuRenderNode {
+    /// True when driven by the proprietary NVIDIA kernel module (`nvidia`), where
+    /// QEMU's GBM/EGL render-node initialization (`qemu_egl_rn_init`) fails with
+    /// `EGL_NOT_INITIALIZED` under libvirt.
+    pub fn is_nvidia_proprietary(&self) -> bool {
+        self.driver_name == "nvidia"
+    }
+
+    /// True when this render node uses a Mesa-backed DRM driver (AMD, Intel, Nouveau, etc.)
+    /// suitable for QEMU VirGL/EGL zero-copy DMABUF.
+    pub fn supports_virgl_dmabuf(&self) -> bool {
+        !self.is_nvidia_proprietary()
+    }
 }
 
 /// Probed host virtualization capabilities used to validate VM defaults.
@@ -229,6 +250,23 @@ pub struct HostCapabilities {
     pub storage_dir: PathBuf,
     pub storage_is_btrfs: bool,
     pub storage_btrfs_cow_enabled: bool,
+}
+
+impl HostCapabilities {
+    /// First detected DRI render node backed by a Mesa-compatible driver (AMD/Intel/etc.).
+    pub fn preferred_gl_render_node(&self) -> Option<&GpuRenderNode> {
+        self.render_nodes.iter().find(|n| n.supports_virgl_dmabuf())
+    }
+
+    /// True when at least one DRI render node exists, and all of them use the
+    /// proprietary NVIDIA driver (`nvidia`).
+    pub fn has_nvidia_proprietary_only(&self) -> bool {
+        !self.render_nodes.is_empty()
+            && self
+                .render_nodes
+                .iter()
+                .all(GpuRenderNode::is_nvidia_proprietary)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
