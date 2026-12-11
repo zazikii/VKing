@@ -21,7 +21,7 @@ use crate::theme::bind_reduced_motion;
 pub fn open_create_vm_wizard(
     parent: &impl IsA<Window>,
     backend: Arc<dyn Backend>,
-    on_created: impl Fn(String) + 'static,
+    on_created: impl Fn(String, Option<String>) + 'static,
 ) {
     let dialog = Window::builder()
         .transient_for(parent)
@@ -54,8 +54,10 @@ pub fn open_create_vm_wizard(
 
     let err_lbl = Label::new(None);
     err_lbl.add_css_class("error-banner");
-    err_lbl.set_halign(Align::Start);
+    err_lbl.set_halign(Align::Fill);
+    err_lbl.set_xalign(0.0);
     err_lbl.set_wrap(true);
+    err_lbl.set_selectable(true);
     err_lbl.set_visible(false);
     root.append(&err_lbl);
 
@@ -603,7 +605,7 @@ pub fn open_create_vm_wizard(
             let (tx, rx) = async_channel::bounded(1);
 
             std::thread::spawn(move || {
-                let res = (|| -> vmui_core::CoreResult<String> {
+                let res = (|| -> vmui_core::CoreResult<(String, Option<String>)> {
                     let vol_name = format!("{}.qcow2", spec.name);
                     let disk_path = backend_bg.create_qcow2_volume(
                         &spec.storage_dir,
@@ -612,10 +614,26 @@ pub fn open_create_vm_wizard(
                     )?;
                     let generated = build_new_vm_xml(&spec, &disk_path, &caps);
                     let vm = backend_bg.define_vm_xml(&generated.xml, true)?;
-                    if spec.start_immediately {
-                        backend_bg.start_vm(&vm.uuid)?;
-                    }
-                    Ok(vm.uuid)
+                    let start_error = if spec.start_immediately {
+                        match backend_bg.start_vm(&vm.uuid) {
+                            Ok(()) => None,
+                            Err(e) => {
+                                let msg = e.to_string();
+                                if msg.contains("Permission denied") {
+                                    Some(format!(
+                                        "{msg} (Hint: if your ISO is inside your home directory, \
+                                         move it to /var/lib/libvirt/images or grant traverse \
+                                         permission to the QEMU user.)"
+                                    ))
+                                } else {
+                                    Some(msg)
+                                }
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                    Ok((vm.uuid, start_error))
                 })();
                 let _ = tx.send_blocking(res);
             });
@@ -626,8 +644,8 @@ pub fn open_create_vm_wizard(
             let on_created = Rc::clone(&on_created);
             glib::spawn_future_local(async move {
                 match rx.recv().await {
-                    Ok(Ok(uuid)) => {
-                        on_created(uuid);
+                    Ok(Ok((uuid, start_error))) => {
+                        on_created(uuid, start_error);
                         if let Some(d) = dlg_w.upgrade() {
                             d.close();
                         }

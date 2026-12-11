@@ -997,10 +997,19 @@ pub fn build_main_window(
             };
             let st_sel = Rc::clone(&st);
             let sw_sel = Rc::clone(&sw);
-            crate::create_wizard::open_create_vm_wizard(&win, backend, move |new_uuid| {
-                st_sel.borrow_mut().selected_uuid = Some(new_uuid);
-                sw_sel("screen");
-            });
+            let err_sel = Rc::clone(&err_cb);
+            crate::create_wizard::open_create_vm_wizard(
+                &win,
+                backend,
+                move |new_uuid, start_error| {
+                    st_sel.borrow_mut().selected_uuid = Some(new_uuid);
+                    if let Some(err) = start_error {
+                        err_sel(format!("VM created, but failed to start: {err}"));
+                    } else {
+                        sw_sel("screen");
+                    }
+                },
+            );
         })
     };
 

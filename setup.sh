@@ -231,6 +231,23 @@ setup_system() {
             log "btrfs CoW is already disabled (No_COW) on ${images_dir}."
         fi
     fi
+
+    # Ensure libvirt 'default' storage pool exists, is active, and autostarts.
+    if ! sudo virsh pool-info default >/dev/null 2>&1; then
+        log "Defining libvirt 'default' storage pool at ${images_dir}..."
+        sudo virsh pool-define-as default dir --target "${images_dir}" || warn "Failed to define libvirt 'default' storage pool."
+    fi
+    if sudo virsh pool-info default >/dev/null 2>&1; then
+        if ! sudo virsh pool-info default | grep -qE '^State:\s+running'; then
+            log "Starting libvirt 'default' storage pool..."
+            sudo virsh pool-build default >/dev/null 2>&1 || true
+            sudo virsh pool-start default || warn "Failed to start libvirt 'default' storage pool."
+        fi
+        if ! sudo virsh pool-info default | grep -qE '^Autostart:\s+yes'; then
+            log "Enabling autostart on libvirt 'default' storage pool..."
+            sudo virsh pool-autostart default || true
+        fi
+    fi
 }
 
 install_desktop_entry() {

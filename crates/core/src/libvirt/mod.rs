@@ -143,4 +143,17 @@ mod tests {
                 .all(|v| v.uuid != created.uuid)
         );
     }
+
+    #[test]
+    fn test_driver_auto_provisions_missing_storage_pool() {
+        let backend = LibvirtBackend::connect("test:///default").expect("connect");
+        let pool_dir = std::path::Path::new("/var/lib/libvirt/images");
+        let vol_path = backend
+            .create_qcow2_volume(pool_dir, "vmui-test-disk.qcow2", 20)
+            .expect("auto-provision default pool and create qcow2 volume");
+        assert_eq!(
+            vol_path,
+            std::path::PathBuf::from("/var/lib/libvirt/images/vmui-test-disk.qcow2")
+        );
+    }
 }

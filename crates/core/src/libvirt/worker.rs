@@ -15,6 +15,7 @@ use async_channel::{Receiver, Sender};
 use tracing::{debug, warn};
 use virt::connect::Connect;
 use virt::domain::Domain;
+use virt::storage_pool::StoragePool;
 use virt::storage_vol::StorageVol;
 use virt::sys;
 
@@ -817,25 +818,103 @@ fn list_host_usb_impl(conn: &Connect) -> CoreResult<Vec<UsbHostDevice>> {
     Ok(out)
 }
 
+fn derive_pool_name(pool_dir: &Path) -> String {
+    let suffix: String = pool_dir
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("images")
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    if suffix.is_empty() {
+        "vking-images".to_string()
+    } else {
+        format!("vking-{suffix}")
+    }
+}
+
+fn define_dir_storage_pool(
+    conn: &Connect,
+    pool_name: &str,
+    pool_dir_str: &str,
+) -> CoreResult<StoragePool> {
+    let pool_xml = format!(
+        "<pool type='dir'>\n\
+           <name>{}</name>\n\
+           <target>\n\
+             <path>{}</path>\n\
+           </target>\n\
+         </pool>",
+        xml_escape(pool_name),
+        xml_escape(pool_dir_str),
+    );
+    let pool = conn.define_storage_pool_xml(&pool_xml, 0).map_err(|e| {
+        CoreError::Other(format!(
+            "failed to auto-define libvirt storage pool '{pool_name}' for '{pool_dir_str}': {e}"
+        ))
+    })?;
+    // `build(0)` ensures the target directory exists while preserving existing attributes (e.g. btrfs +C).
+    let _ = pool.build(0);
+    pool.create(0).map_err(|e| {
+        CoreError::Other(format!(
+            "failed to start libvirt storage pool '{pool_name}' for '{pool_dir_str}': {e}"
+        ))
+    })?;
+    let _ = pool.set_autostart(true);
+    debug!(
+        pool = pool_name,
+        path = pool_dir_str,
+        "auto-provisioned libvirt storage pool"
+    );
+    Ok(pool)
+}
+
+fn ensure_storage_pool(conn: &Connect, pool_dir: &Path) -> CoreResult<StoragePool> {
+    let pool_dir_str = pool_dir.to_string_lossy();
+    let is_default_dir = pool_dir == Path::new(crate::capabilities::DEFAULT_STORAGE_DIR);
+
+    let pool = match conn.lookup_storage_pool_by_target_path(&pool_dir_str) {
+        Ok(p) => p,
+        Err(_) if is_default_dir => match conn.lookup_storage_pool_by_name("default") {
+            Ok(p) => p,
+            Err(_) => define_dir_storage_pool(conn, "default", &pool_dir_str)?,
+        },
+        Err(_) => {
+            let pool_name = derive_pool_name(pool_dir);
+            match conn.lookup_storage_pool_by_name(&pool_name) {
+                Ok(p) => p,
+                Err(_) => define_dir_storage_pool(conn, &pool_name, &pool_dir_str)?,
+            }
+        }
+    };
+
+    if !pool.is_active().unwrap_or(false) {
+        let _ = pool.build(0);
+        pool.create(0).map_err(|e| {
+            CoreError::Other(format!(
+                "failed to activate libvirt storage pool for '{pool_dir_str}': {e}"
+            ))
+        })?;
+        let _ = pool.set_autostart(true);
+    }
+
+    let _ = pool.refresh(0);
+    Ok(pool)
+}
+
 fn create_qcow2_volume_impl(
     conn: &Connect,
     pool_dir: &Path,
     filename: &str,
     size_gib: u64,
 ) -> CoreResult<PathBuf> {
-    let pool_dir_str = pool_dir.to_string_lossy();
-    let pool = conn
-        .lookup_storage_pool_by_target_path(&pool_dir_str)
-        .or_else(|_| conn.lookup_storage_pool_by_name("default"))
-        .map_err(|e| {
-            CoreError::Other(format!(
-                "libvirt storage pool for '{pool_dir_str}' not found (ensure 'default' pool exists): {e}"
-            ))
-        })?;
-
-    if !pool.is_active().unwrap_or(false) {
-        let _ = pool.create(0);
-    }
+    let pool = ensure_storage_pool(conn, pool_dir)?;
 
     let capacity_bytes = size_gib.saturating_mul(1024 * 1024 * 1024);
     let vol_xml = format!(
