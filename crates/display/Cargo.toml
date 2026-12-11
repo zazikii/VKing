@@ -13,7 +13,6 @@ async-trait.workspace = true
 cpal.workspace = true
 gtk4.workspace = true
 libc.workspace = true
-memmap2.workspace = true
 qemu-display.workspace = true
 serde_bytes.workspace = true
 tracing.workspace = true

@@ -18,7 +18,7 @@ use tracing::{debug, info, warn};
 
 use crate::dbus::{DisplayEvent, InputCmd};
 use crate::keymap::{QNUM_DELETE, QNUM_LEFT_ALT, QNUM_LEFT_CTRL};
-use crate::paintable::{CopyScanout, CopyUpdate, MAX_FRAME_DIM, PIXMAN_X8R8G8B8};
+use crate::paintable::{CopyScanout, CopyUpdate, MAX_FRAME_DIM, MAX_FRAME_PIXELS, PIXMAN_X8R8G8B8};
 
 const ENC_RAW: i32 = 0;
 const ENC_COPYRECT: i32 = 1;
@@ -28,8 +28,8 @@ const ENC_EXTENDED_DESKTOP_SIZE: i32 = -308;
 const MAX_CLIPBOARD_BYTES: usize = 1024 * 1024;
 const MAX_DESKTOP_NAME_BYTES: usize = 4096;
 
-/// Validate VNC framebuffer dimensions against `MAX_FRAME_DIM` and return `(byte_len, stride)`
-/// using checked `usize` arithmetic.
+/// Validate VNC framebuffer dimensions against `MAX_FRAME_DIM` and `MAX_FRAME_PIXELS`
+/// (8192 × 8192, 256 MiB) and return `(byte_len, stride)` using checked `usize` arithmetic.
 fn vnc_fb_byte_len(w: u32, h: u32) -> Result<(usize, u32), String> {
     if w == 0 || h == 0 {
         return Err(format!("invalid zero VNC framebuffer size ({w}x{h})"));
@@ -37,6 +37,14 @@ fn vnc_fb_byte_len(w: u32, h: u32) -> Result<(usize, u32), String> {
     if w > MAX_FRAME_DIM || h > MAX_FRAME_DIM {
         return Err(format!(
             "VNC framebuffer size {w}x{h} exceeds maximum {MAX_FRAME_DIM}x{MAX_FRAME_DIM}"
+        ));
+    }
+    let pixels = (w as usize)
+        .checked_mul(h as usize)
+        .ok_or_else(|| "VNC framebuffer pixel count overflow".to_string())?;
+    if pixels > MAX_FRAME_PIXELS {
+        return Err(format!(
+            "VNC framebuffer {w}x{h} ({pixels} px) exceeds pixel cap {MAX_FRAME_PIXELS} px"
         ));
     }
     let stride_usize = (w as usize)
@@ -722,8 +730,10 @@ mod tests {
     #[test]
     fn vnc_framebuffer_and_rect_bounds_prevent_overflow_and_oom() {
         assert_eq!(vnc_fb_byte_len(1920, 1080), Ok((1920 * 1080 * 4, 1920 * 4)));
+        assert!(vnc_fb_byte_len(7680, 4320).is_ok()); // 8K allowed
         assert!(vnc_fb_byte_len(0, 1080).is_err());
         assert!(vnc_fb_byte_len(1920, 0).is_err());
+        assert!(vnc_fb_byte_len(16_384, 16_384).is_err()); // 1 GiB rejected by pixel cap
         assert!(vnc_fb_byte_len(65_535, 65_535).is_err());
         assert!(vnc_fb_byte_len(MAX_FRAME_DIM + 1, 100).is_err());
 
