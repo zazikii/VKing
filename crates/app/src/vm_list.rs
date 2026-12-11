@@ -131,6 +131,7 @@ fn format_row_metrics(vm: &VmSummary, stats: Option<&VmStats>) -> String {
 }
 
 /// Synchronize the sidebar `ListBox` against the latest filtered VM slice in place.
+/// Returns the row to select after any caller-held `RefCell` borrows are released.
 pub fn sync_vm_list(
     list_box: &ListBox,
     rows: &mut HashMap<String, VmRowWidgets>,
@@ -138,7 +139,7 @@ pub fn sync_vm_list(
     vms: &[VmSummary],
     stats: &HashMap<String, VmStats>,
     filter: &str,
-) {
+) -> Option<ListBoxRow> {
     let filter_lc = filter.trim().to_ascii_lowercase();
     let visible: Vec<&VmSummary> = vms
         .iter()
@@ -154,7 +155,7 @@ pub fn sync_vm_list(
                 w.update(vm, stats.get(&vm.uuid));
             }
         }
-        return;
+        return None;
     }
 
     // Preserve currently selected UUID across list membership changes.
@@ -165,21 +166,23 @@ pub fn sync_vm_list(
     }
     rows.clear();
 
+    let mut row_to_select = None;
     for vm in visible {
         let w = VmRowWidgets::new(vm, stats.get(&vm.uuid));
         list_box.append(&w.row);
         if selected_uuid.as_deref() == Some(vm.uuid.as_str()) {
-            list_box.select_row(Some(&w.row));
+            row_to_select = Some(w.row.clone());
         }
         rows.insert(vm.uuid.clone(), w);
     }
 
-    if list_box.selected_row().is_none()
+    if row_to_select.is_none()
         && let Some(first_uuid) = next_order.first()
         && let Some(first) = rows.get(first_uuid)
     {
-        list_box.select_row(Some(&first.row));
+        row_to_select = Some(first.row.clone());
     }
 
     *order = next_order;
+    row_to_select
 }

@@ -5,12 +5,8 @@ use gtk4::{CssProvider, STYLE_PROVIDER_PRIORITY_APPLICATION, Settings, gdk};
 
 const ZAZIKI_CSS: &str = include_str!("../assets/zaziki-theme.css");
 
-/// Load the single-file Zaziki UI stylesheet onto the default display and prefer dark mode.
+/// Load the single-file Zaziki UI stylesheet onto the default display.
 pub fn apply_zaziki_theme() {
-    if let Some(settings) = Settings::default() {
-        settings.set_gtk_application_prefer_dark_theme(true);
-    }
-
     if let Some(display) = gdk::Display::default() {
         let provider = CssProvider::new();
         provider.load_from_string(ZAZIKI_CSS);
