@@ -10,7 +10,85 @@ use gtk4::prelude::*;
 use gtk4::subclass::prelude::*;
 use gtk4::{cairo, gdk, glib, graphene};
 use memmap2::Mmap;
-use tracing::error;
+use tracing::{error, warn};
+
+/// Maximum accepted framebuffer width or height from QEMU or a VNC server.
+pub const MAX_FRAME_DIM: u32 = 16_384;
+
+/// Validate frame dimensions, stride, and buffer length before constructing a `gdk::MemoryTexture`.
+///
+/// Prevents passing zero dimensions or under-sized buffers to `gdk_memory_texture_new`, which
+/// returns NULL on mismatch (UB inside `gtk-rs`'s `NonNull::new_unchecked` in release builds).
+pub fn validate_frame(
+    width: u32,
+    height: u32,
+    stride: u32,
+    bpp: usize,
+    len: usize,
+) -> Result<usize, String> {
+    if width == 0 || height == 0 {
+        return Err(format!("zero frame dimension ({width}x{height})"));
+    }
+    if width > MAX_FRAME_DIM || height > MAX_FRAME_DIM {
+        return Err(format!(
+            "frame dimension {width}x{height} exceeds maximum {MAX_FRAME_DIM}x{MAX_FRAME_DIM}"
+        ));
+    }
+    if bpp == 0 {
+        return Err("bytes-per-pixel must be non-zero".into());
+    }
+    let w = width as usize;
+    let h = height as usize;
+    let s = stride as usize;
+    let row_bytes = w
+        .checked_mul(bpp)
+        .ok_or_else(|| "frame row byte count overflow".to_string())?;
+    if s < row_bytes {
+        return Err(format!(
+            "frame stride {s} is smaller than width * bpp ({row_bytes})"
+        ));
+    }
+    let min_len = s
+        .checked_mul(h - 1)
+        .and_then(|v| v.checked_add(row_bytes))
+        .ok_or_else(|| "frame byte length overflow".to_string())?;
+    if len < min_len {
+        return Err(format!(
+            "frame buffer length {len} is smaller than required {min_len} bytes"
+        ));
+    }
+    Ok(min_len)
+}
+
+/// Verify via `fstat(2)` that an SHM file descriptor is at least `offset + map_len` bytes
+/// before `mmap(2)`, preventing `SIGBUS` when reading past EOF of a truncated memfd.
+fn validate_shm_fd_size(fd: std::os::fd::RawFd, offset: u32, map_len: usize) -> Result<(), String> {
+    if map_len == 0 {
+        return Err("refusing zero-length SHM mapping".into());
+    }
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: `st` is valid writable memory; `fstat` only inspects `fd`.
+    if unsafe { libc::fstat(fd, &raw mut st) } != 0 {
+        return Err(format!(
+            "fstat on QEMU SHM fd failed: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    if st.st_size < 0 {
+        return Err("QEMU SHM fd reported negative st_size".into());
+    }
+    let file_size = u64::try_from(st.st_size).map_err(|_| "invalid st_size".to_string())?;
+    let map_len_u64 = u64::try_from(map_len).map_err(|_| "SHM map length overflow".to_string())?;
+    let end = u64::from(offset)
+        .checked_add(map_len_u64)
+        .ok_or_else(|| "SHM offset + length overflow".to_string())?;
+    if end > file_size {
+        return Err(format!(
+            "QEMU SHM mapping ({offset} + {map_len} = {end}) exceeds fd size {file_size}"
+        ));
+    }
+    Ok(())
+}
 
 #[derive(Debug)]
 pub struct DmabufScanout {
@@ -347,6 +425,24 @@ impl VmPaintable {
     }
 
     pub fn set_dmabuf_scanout(&self, scanout: DmabufScanout) {
+        if scanout.width == 0
+            || scanout.height == 0
+            || scanout.backing_width == 0
+            || scanout.backing_height == 0
+            || scanout.width > MAX_FRAME_DIM
+            || scanout.height > MAX_FRAME_DIM
+            || scanout.backing_width > MAX_FRAME_DIM
+            || scanout.backing_height > MAX_FRAME_DIM
+        {
+            warn!(
+                width = scanout.width,
+                height = scanout.height,
+                backing_width = scanout.backing_width,
+                backing_height = scanout.backing_height,
+                "rejecting DMABUF scanout with invalid dimensions"
+            );
+            return;
+        }
         let size_changed = {
             let mut st = self.imp().state.borrow_mut();
             let offload_eligible = !scanout.y0_top
@@ -411,8 +507,23 @@ impl VmPaintable {
         let Some(format) = pixman_to_gdk_format(scanout.pixman_format) else {
             return;
         };
-        let byte_len = scanout.height as usize * scanout.stride as usize;
-        // SAFETY: QEMU exposes a shared backing file of at least `offset + height * stride` bytes.
+        let Some(byte_len) = (scanout.height as usize).checked_mul(scanout.stride as usize) else {
+            warn!("rejecting SHM scanout: height * stride overflow");
+            return;
+        };
+        if let Err(reason) =
+            validate_frame(scanout.width, scanout.height, scanout.stride, 4, byte_len)
+        {
+            warn!("rejecting SHM scanout: {reason}");
+            return;
+        }
+        if let Err(reason) = validate_shm_fd_size(scanout.fd.as_raw_fd(), scanout.offset, byte_len)
+        {
+            warn!("rejecting SHM scanout: {reason}");
+            return;
+        }
+        // SAFETY: `validate_shm_fd_size` verified via `fstat` that `fd` is at least
+        // `offset + byte_len` bytes before mapping.
         let Ok(mmap) = (unsafe {
             memmap2::MmapOptions::new()
                 .len(byte_len)
@@ -421,6 +532,12 @@ impl VmPaintable {
         }) else {
             return;
         };
+        if let Err(reason) =
+            validate_frame(scanout.width, scanout.height, scanout.stride, 4, mmap.len())
+        {
+            warn!("rejecting SHM mmap texture: {reason}");
+            return;
+        }
 
         let bytes = glib::Bytes::from(mmap.as_ref());
         let tex = gdk::MemoryTexture::new(
@@ -461,6 +578,12 @@ impl VmPaintable {
             let mut st = self.imp().state.borrow_mut();
             st.frames_in_window += 1;
             if let FrameBackend::Shm(shm) = &mut st.backend {
+                if let Err(reason) =
+                    validate_frame(shm.width, shm.height, shm.stride, 4, shm.mmap.len())
+                {
+                    warn!("ignoring SHM update with invalid frame geometry: {reason}");
+                    return;
+                }
                 let bytes = glib::Bytes::from(shm.mmap.as_ref());
                 shm.texture = Some(
                     gdk::MemoryTexture::new(
@@ -481,6 +604,16 @@ impl VmPaintable {
         let Some(format) = pixman_to_gdk_format(scanout.pixman_format) else {
             return;
         };
+        if let Err(reason) = validate_frame(
+            scanout.width,
+            scanout.height,
+            scanout.stride,
+            4,
+            scanout.data.len(),
+        ) {
+            warn!("rejecting copy scanout: {reason}");
+            return;
+        }
         let bytes = glib::Bytes::from(&scanout.data);
         let tex = gdk::MemoryTexture::new(
             scanout.width as i32,
@@ -535,23 +668,51 @@ impl VmPaintable {
                 let uh = update.h as usize;
                 let dst_stride = copy.stride as usize;
                 let src_stride = update.stride as usize;
-                let row_bytes = uw.saturating_mul(bpp);
+                let Some(row_bytes) = uw.checked_mul(bpp) else {
+                    return;
+                };
+                if ux
+                    .checked_add(uw)
+                    .is_none_or(|end_x| end_x > copy.width as usize)
+                {
+                    warn!("ignoring copy update exceeding framebuffer width");
+                    return;
+                }
 
                 for row in 0..uh {
-                    let dst_y = uy + row;
+                    let Some(dst_y) = uy.checked_add(row) else {
+                        break;
+                    };
                     if dst_y >= copy.height as usize {
                         break;
                     }
-                    let src_start = row * src_stride;
-                    let dst_start = dst_y * dst_stride + ux * bpp;
-                    if src_start + row_bytes <= update.data.len()
-                        && dst_start + row_bytes <= copy.pixels.len()
-                    {
-                        copy.pixels[dst_start..dst_start + row_bytes]
-                            .copy_from_slice(&update.data[src_start..src_start + row_bytes]);
+                    let Some(src_start) = row.checked_mul(src_stride) else {
+                        break;
+                    };
+                    let Some(dst_start) = dst_y
+                        .checked_mul(dst_stride)
+                        .and_then(|o| ux.checked_mul(bpp).and_then(|xoff| o.checked_add(xoff)))
+                    else {
+                        break;
+                    };
+                    let Some(src_end) = src_start.checked_add(row_bytes) else {
+                        break;
+                    };
+                    let Some(dst_end) = dst_start.checked_add(row_bytes) else {
+                        break;
+                    };
+                    if src_end <= update.data.len() && dst_end <= copy.pixels.len() {
+                        copy.pixels[dst_start..dst_end]
+                            .copy_from_slice(&update.data[src_start..src_end]);
                     }
                 }
 
+                if let Err(reason) =
+                    validate_frame(copy.width, copy.height, copy.stride, bpp, copy.pixels.len())
+                {
+                    warn!("ignoring copy update with invalid frame geometry: {reason}");
+                    return;
+                }
                 let bytes = glib::Bytes::from(&copy.pixels);
                 copy.texture = Some(
                     gdk::MemoryTexture::new(
@@ -639,4 +800,51 @@ fn build_dmabuf_texture(
     _dmabuf: &DmabufState,
 ) -> Result<gdk::Texture, String> {
     Err("GdkDmabufTexture is only supported on Linux Wayland/EGL".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write;
+    use std::os::fd::AsRawFd;
+
+    use super::*;
+
+    #[test]
+    fn validate_frame_rejects_zero_oversized_short_stride_and_short_buffer() {
+        // Valid 1920x1080 BGRA frame
+        assert_eq!(
+            validate_frame(1920, 1080, 1920 * 4, 4, 1920 * 1080 * 4),
+            Ok(1920 * 1080 * 4)
+        );
+        // Valid padded stride where last row only requires width * bpp
+        assert_eq!(validate_frame(10, 2, 64, 4, 64 + 40), Ok(64 + 40));
+        // Zero dimensions
+        assert!(validate_frame(0, 100, 400, 4, 40_000).is_err());
+        assert!(validate_frame(100, 0, 400, 4, 40_000).is_err());
+        // Exceeds MAX_FRAME_DIM
+        assert!(
+            validate_frame(MAX_FRAME_DIM + 1, 10, (MAX_FRAME_DIM + 1) * 4, 4, 1 << 30).is_err()
+        );
+        // Stride smaller than width * bpp
+        assert!(validate_frame(100, 10, 399, 4, 100_000).is_err());
+        // Buffer shorter than required
+        assert!(validate_frame(10, 2, 64, 4, 64 + 39).is_err());
+    }
+
+    #[test]
+    fn validate_shm_fd_size_prevents_past_eof_mapping() {
+        let path = std::env::temp_dir().join(format!("vking-shm-test-{}.bin", std::process::id()));
+        let mut f = std::fs::File::create(&path).expect("create temp shm file");
+        f.write_all(&[0u8; 4096]).expect("write 4096 bytes");
+        f.sync_all().ok();
+
+        assert!(validate_shm_fd_size(f.as_raw_fd(), 0, 4096).is_ok());
+        assert!(validate_shm_fd_size(f.as_raw_fd(), 1024, 3072).is_ok());
+        assert!(validate_shm_fd_size(f.as_raw_fd(), 1024, 3073).is_err());
+        assert!(validate_shm_fd_size(f.as_raw_fd(), 4096, 1).is_err());
+        assert!(validate_shm_fd_size(f.as_raw_fd(), 0, 0).is_err());
+
+        drop(f);
+        let _ = std::fs::remove_file(&path);
+    }
 }

@@ -18,13 +18,85 @@ use tracing::{debug, info, warn};
 
 use crate::dbus::{DisplayEvent, InputCmd};
 use crate::keymap::{QNUM_DELETE, QNUM_LEFT_ALT, QNUM_LEFT_CTRL};
-use crate::paintable::{CopyScanout, CopyUpdate, PIXMAN_X8R8G8B8};
+use crate::paintable::{CopyScanout, CopyUpdate, MAX_FRAME_DIM, PIXMAN_X8R8G8B8};
 
 const ENC_RAW: i32 = 0;
 const ENC_COPYRECT: i32 = 1;
 const ENC_DESKTOP_SIZE: i32 = -223;
 const ENC_QEMU_EXTENDED_KEY: i32 = -258;
 const ENC_EXTENDED_DESKTOP_SIZE: i32 = -308;
+const MAX_CLIPBOARD_BYTES: usize = 1024 * 1024;
+const MAX_DESKTOP_NAME_BYTES: usize = 4096;
+
+/// Validate VNC framebuffer dimensions against `MAX_FRAME_DIM` and return `(byte_len, stride)`
+/// using checked `usize` arithmetic.
+fn vnc_fb_byte_len(w: u32, h: u32) -> Result<(usize, u32), String> {
+    if w == 0 || h == 0 {
+        return Err(format!("invalid zero VNC framebuffer size ({w}x{h})"));
+    }
+    if w > MAX_FRAME_DIM || h > MAX_FRAME_DIM {
+        return Err(format!(
+            "VNC framebuffer size {w}x{h} exceeds maximum {MAX_FRAME_DIM}x{MAX_FRAME_DIM}"
+        ));
+    }
+    let stride_usize = (w as usize)
+        .checked_mul(4)
+        .ok_or_else(|| "VNC stride overflow".to_string())?;
+    let total = stride_usize
+        .checked_mul(h as usize)
+        .ok_or_else(|| "VNC framebuffer byte size overflow".to_string())?;
+    let stride = u32::try_from(stride_usize).map_err(|_| "VNC stride u32 overflow".to_string())?;
+    Ok((total, stride))
+}
+
+/// Validate a VNC update rectangle against the active framebuffer and return its `w * h * 4`
+/// byte size using checked `usize` arithmetic.
+fn vnc_rect_byte_len(
+    fb_w: u32,
+    fb_h: u32,
+    x: u16,
+    y: u16,
+    w: u16,
+    h: u16,
+) -> Result<usize, String> {
+    let end_x = usize::from(x)
+        .checked_add(usize::from(w))
+        .ok_or_else(|| "VNC rect x + w overflow".to_string())?;
+    let end_y = usize::from(y)
+        .checked_add(usize::from(h))
+        .ok_or_else(|| "VNC rect y + h overflow".to_string())?;
+    if end_x > fb_w as usize || end_y > fb_h as usize {
+        return Err(format!(
+            "VNC rect ({x},{y} {w}x{h}) exceeds framebuffer {fb_w}x{fb_h}"
+        ));
+    }
+    usize::from(w)
+        .checked_mul(usize::from(h))
+        .and_then(|px| px.checked_mul(4))
+        .ok_or_else(|| "VNC rect byte size overflow".to_string())
+}
+
+/// Read exactly `total` bytes from `reader`, keeping at most `max_keep` bytes in memory and
+/// discarding any remainder in a fixed-size scratch buffer so the stream stays synchronized.
+fn read_bounded_and_discard(
+    reader: &mut impl Read,
+    total: usize,
+    max_keep: usize,
+) -> std::io::Result<Vec<u8>> {
+    let keep = total.min(max_keep);
+    let mut kept = vec![0u8; keep];
+    if keep > 0 {
+        reader.read_exact(&mut kept)?;
+    }
+    let mut remaining = total - keep;
+    let mut scratch = [0u8; 8192];
+    while remaining > 0 {
+        let chunk = remaining.min(scratch.len());
+        reader.read_exact(&mut scratch[..chunk])?;
+        remaining -= chunk;
+    }
+    Ok(kept)
+}
 
 pub enum VncTransport {
     Unix(UnixStream),
@@ -155,11 +227,11 @@ fn run_vnc_blocking(
         .map_err(|e| format!("VNC ServerInit read failed: {e}"))?;
     let mut fb_w = u16::from_be_bytes([srv_init[0], srv_init[1]]) as u32;
     let mut fb_h = u16::from_be_bytes([srv_init[2], srv_init[3]]) as u32;
-    let name_len = u32::from_be_bytes([srv_init[20], srv_init[21], srv_init[22], srv_init[23]]);
-    let mut name_buf = vec![0u8; (name_len as usize).min(4096)];
-    if !name_buf.is_empty() {
-        let _ = stream.read_exact(&mut name_buf);
-    }
+    let (fb_bytes, stride) = vnc_fb_byte_len(fb_w, fb_h)?;
+    let name_len =
+        u32::from_be_bytes([srv_init[20], srv_init[21], srv_init[22], srv_init[23]]) as usize;
+    let name_buf = read_bounded_and_discard(&mut stream, name_len, MAX_DESKTOP_NAME_BYTES)
+        .map_err(|e| format!("VNC desktop name read failed: {e}"))?;
     info!(
         "VNC connected: {} ({}x{})",
         String::from_utf8_lossy(&name_buf),
@@ -199,13 +271,12 @@ fn run_vnc_blocking(
         .map_err(|e| format!("VNC SetEncodings failed: {e}"))?;
 
     // Send initial blank scanout so paintable allocates its framebuffer.
-    let stride = fb_w * 4;
     let _ = event_tx.send_blocking(DisplayEvent::ScanoutCopy(CopyScanout {
         width: fb_w,
         height: fb_h,
         stride,
         pixman_format: PIXMAN_X8R8G8B8,
-        data: vec![0u8; (stride * fb_h) as usize],
+        data: vec![0u8; fb_bytes],
         is_vnc: true,
     }));
 
@@ -340,7 +411,7 @@ fn run_vnc_blocking(
         .map_err(|e| format!("spawn VNC input thread: {e}"))?;
 
     stream.set_read_timeout(Some(Duration::from_millis(500)));
-    let mut fb_copy = vec![0u8; (fb_w * fb_h * 4) as usize];
+    let mut fb_copy = vec![0u8; fb_bytes];
 
     while running.load(Ordering::Relaxed) {
         let mut msg_type = [0u8; 1];
@@ -381,7 +452,10 @@ fn run_vnc_blocking(
 
                     match enc {
                         ENC_RAW => {
-                            let len = usize::from(w) * usize::from(h) * 4;
+                            let len = vnc_rect_byte_len(fb_w, fb_h, x, y, w, h)?;
+                            if len == 0 {
+                                continue;
+                            }
                             let mut data = vec![0u8; len];
                             stream
                                 .read_exact(&mut data)
@@ -401,18 +475,22 @@ fn run_vnc_blocking(
                             stream
                                 .read_exact(&mut src)
                                 .map_err(|e| format!("VNC CopyRect: {e}"))?;
-                            let sx = u16::from_be_bytes([src[0], src[1]]) as usize;
-                            let sy = u16::from_be_bytes([src[2], src[3]]) as usize;
+                            let sx = u16::from_be_bytes([src[0], src[1]]);
+                            let sy = u16::from_be_bytes([src[2], src[3]]);
+                            let len = vnc_rect_byte_len(fb_w, fb_h, x, y, w, h)?;
+                            let _ = vnc_rect_byte_len(fb_w, fb_h, sx, sy, w, h)?;
+                            if len == 0 {
+                                continue;
+                            }
                             let rw = usize::from(w);
                             let rh_u = usize::from(h);
-                            let mut rect_buf = vec![0u8; rw * rh_u * 4];
+                            let sx_u = usize::from(sx);
+                            let sy_u = usize::from(sy);
+                            let row_bytes = rw * 4;
+                            let mut rect_buf = vec![0u8; len];
                             for row in 0..rh_u {
-                                let src_row = sy + row;
-                                if src_row >= fb_h as usize {
-                                    break;
-                                }
-                                let src_off = (src_row * fb_w as usize + sx) * 4;
-                                let row_bytes = rw * 4;
+                                let src_row = sy_u + row;
+                                let src_off = (src_row * fb_w as usize + sx_u) * 4;
                                 if src_off + row_bytes <= fb_copy.len() {
                                     rect_buf[row * row_bytes..(row + 1) * row_bytes]
                                         .copy_from_slice(&fb_copy[src_off..src_off + row_bytes]);
@@ -429,14 +507,17 @@ fn run_vnc_blocking(
                             }));
                         }
                         ENC_DESKTOP_SIZE => {
-                            fb_w = u32::from(w);
-                            fb_h = u32::from(h);
-                            fb_copy = vec![0u8; (fb_w * fb_h * 4) as usize];
+                            let new_w = u32::from(w);
+                            let new_h = u32::from(h);
+                            let (new_bytes, new_stride) = vnc_fb_byte_len(new_w, new_h)?;
+                            fb_w = new_w;
+                            fb_h = new_h;
+                            fb_copy = vec![0u8; new_bytes];
                             let _ =
                                 event_tx.send_blocking(DisplayEvent::ScanoutCopy(CopyScanout {
                                     width: fb_w,
                                     height: fb_h,
-                                    stride: fb_w * 4,
+                                    stride: new_stride,
                                     pixman_format: PIXMAN_X8R8G8B8,
                                     data: fb_copy.clone(),
                                     is_vnc: true,
@@ -449,21 +530,20 @@ fn run_vnc_blocking(
                                 .read_exact(&mut sh)
                                 .map_err(|e| format!("VNC ExtDesktopSize hdr: {e}"))?;
                             let n_screens = sh[0] as usize;
-                            let mut discard = vec![0u8; n_screens * 16];
-                            if !discard.is_empty() {
-                                stream
-                                    .read_exact(&mut discard)
-                                    .map_err(|e| format!("VNC ExtDesktopSize screens: {e}"))?;
-                            }
-                            if u32::from(w) != fb_w || u32::from(h) != fb_h {
-                                fb_w = u32::from(w);
-                                fb_h = u32::from(h);
-                                fb_copy = vec![0u8; (fb_w * fb_h * 4) as usize];
+                            let _ = read_bounded_and_discard(&mut stream, n_screens * 16, 0)
+                                .map_err(|e| format!("VNC ExtDesktopSize screens: {e}"))?;
+                            let new_w = u32::from(w);
+                            let new_h = u32::from(h);
+                            if new_w != fb_w || new_h != fb_h {
+                                let (new_bytes, new_stride) = vnc_fb_byte_len(new_w, new_h)?;
+                                fb_w = new_w;
+                                fb_h = new_h;
+                                fb_copy = vec![0u8; new_bytes];
                                 let _ = event_tx.send_blocking(DisplayEvent::ScanoutCopy(
                                     CopyScanout {
                                         width: fb_w,
                                         height: fb_h,
-                                        stride: fb_w * 4,
+                                        stride: new_stride,
                                         pixman_format: PIXMAN_X8R8G8B8,
                                         data: fb_copy.clone(),
                                         is_vnc: true,
@@ -487,20 +567,21 @@ fn run_vnc_blocking(
                 // SetColourMapEntries
                 let mut hdr = [0u8; 5];
                 stream.read_exact(&mut hdr).map_err(|e| e.to_string())?;
-                let count = u16::from_be_bytes([hdr[3], hdr[4]]) as usize;
-                let mut skip = vec![0u8; count * 6];
-                stream.read_exact(&mut skip).map_err(|e| e.to_string())?;
+                let count = usize::from(u16::from_be_bytes([hdr[3], hdr[4]]));
+                let _ = read_bounded_and_discard(&mut stream, count * 6, 0)
+                    .map_err(|e| e.to_string())?;
             }
             2 => {
                 // Bell
             }
             3 => {
-                // ServerCutText
+                // ServerCutText: read at most MAX_CLIPBOARD_BYTES and discard any remaining bytes
+                // so oversized server messages never desynchronize the RFB stream.
                 let mut hdr = [0u8; 7];
                 stream.read_exact(&mut hdr).map_err(|e| e.to_string())?;
                 let len = u32::from_be_bytes([hdr[3], hdr[4], hdr[5], hdr[6]]) as usize;
-                let mut buf = vec![0u8; len.min(1024 * 1024)];
-                stream.read_exact(&mut buf).map_err(|e| e.to_string())?;
+                let buf = read_bounded_and_discard(&mut stream, len, MAX_CLIPBOARD_BYTES)
+                    .map_err(|e| e.to_string())?;
                 if clipboard_enabled.load(Ordering::Relaxed) {
                     let text = String::from_utf8_lossy(&buf).into_owned();
                     let _ = event_tx.send_blocking(DisplayEvent::GuestClipboardText(text));
@@ -519,16 +600,34 @@ fn run_vnc_blocking(
 fn blit_rect(dst: &mut [u8], fb: (u32, u32), rect: (u16, u16, u16, u16), src: &[u8]) {
     let (fb_w, fb_h) = fb;
     let (x, y, w, h) = rect;
-    let row_bytes = usize::from(w) * 4;
+    let Some(row_bytes) = usize::from(w).checked_mul(4) else {
+        return;
+    };
     for row in 0..usize::from(h) {
-        let dy = usize::from(y) + row;
+        let Some(dy) = usize::from(y).checked_add(row) else {
+            break;
+        };
         if dy >= fb_h as usize {
             break;
         }
-        let dst_off = (dy * fb_w as usize + usize::from(x)) * 4;
-        let src_off = row * row_bytes;
-        if dst_off + row_bytes <= dst.len() && src_off + row_bytes <= src.len() {
-            dst[dst_off..dst_off + row_bytes].copy_from_slice(&src[src_off..src_off + row_bytes]);
+        let Some(dst_off) = dy
+            .checked_mul(fb_w as usize)
+            .and_then(|p| p.checked_add(usize::from(x)))
+            .and_then(|p| p.checked_mul(4))
+        else {
+            break;
+        };
+        let Some(src_off) = row.checked_mul(row_bytes) else {
+            break;
+        };
+        let Some(dst_end) = dst_off.checked_add(row_bytes) else {
+            break;
+        };
+        let Some(src_end) = src_off.checked_add(row_bytes) else {
+            break;
+        };
+        if dst_end <= dst.len() && src_end <= src.len() {
+            dst[dst_off..dst_end].copy_from_slice(&src[src_off..src_end]);
         }
     }
 }
@@ -611,5 +710,44 @@ fn vnc_button_bit(btn: MouseButton) -> u8 {
         MouseButton::WheelDown => 1 << 4,
         MouseButton::Side => 1 << 5,
         MouseButton::Extra => 1 << 6,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Cursor;
+
+    use super::*;
+
+    #[test]
+    fn vnc_framebuffer_and_rect_bounds_prevent_overflow_and_oom() {
+        assert_eq!(vnc_fb_byte_len(1920, 1080), Ok((1920 * 1080 * 4, 1920 * 4)));
+        assert!(vnc_fb_byte_len(0, 1080).is_err());
+        assert!(vnc_fb_byte_len(1920, 0).is_err());
+        assert!(vnc_fb_byte_len(65_535, 65_535).is_err());
+        assert!(vnc_fb_byte_len(MAX_FRAME_DIM + 1, 100).is_err());
+
+        // Rect within framebuffer succeeds; rect past framebuffer edge fails.
+        assert_eq!(
+            vnc_rect_byte_len(1920, 1080, 100, 100, 640, 480),
+            Ok(640 * 480 * 4)
+        );
+        assert!(vnc_rect_byte_len(1920, 1080, 1900, 0, 100, 10).is_err());
+        assert!(vnc_rect_byte_len(1920, 1080, 0, 1070, 10, 20).is_err());
+    }
+
+    #[test]
+    fn read_bounded_and_discard_drains_oversized_messages_without_desync() {
+        let mut payload = vec![b'A'; 12];
+        payload.extend_from_slice(&[b'B'; 20_000]);
+        payload.extend_from_slice(b"NEXT");
+
+        let mut cursor = Cursor::new(payload);
+        let kept = read_bounded_and_discard(&mut cursor, 20_012, 12).expect("read & drain");
+        assert_eq!(kept, b"AAAAAAAAAAAA");
+
+        let mut trailer = [0u8; 4];
+        cursor.read_exact(&mut trailer).expect("read trailer");
+        assert_eq!(&trailer, b"NEXT");
     }
 }
