@@ -86,7 +86,7 @@ sudo pacman -S --needed base-devel pkgconf rustup gtk4 libvirt qemu-desktop \
 # Debian / Ubuntu (24.04+) / Linux Mint / Pop!_OS:
 sudo apt update && sudo apt install -y build-essential pkg-config curl \
   libgtk-4-dev libvirt-dev libvirt-daemon-system libvirt-clients qemu-system-x86 qemu-utils \
-  ovmf swtpm swtpm-tools virtiofsd dnsmasq-base libusbredirhost-dev libasound2-dev acl dmidecode fonts-jetbrains-mono
+  ovmf swtpm swtpm-tools virtiofsd dnsmasq-base libusbredirhost-dev libusb-1.0-0-dev libasound2-dev acl dmidecode fonts-jetbrains-mono
 
 # Fedora / RHEL / Nobara:
 sudo dnf install -y gcc gcc-c++ make pkgconf-pkg-config gtk4-devel libvirt libvirt-devel \

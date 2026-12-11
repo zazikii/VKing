@@ -26,6 +26,7 @@ jobs:
             libgtk-4-dev \
             libvirt-dev \
             libusbredirhost-dev \
+            libusb-1.0-0-dev \
             libasound2-dev
 
       - name: Install Rust stable toolchain
