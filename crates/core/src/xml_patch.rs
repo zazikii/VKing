@@ -203,11 +203,13 @@ pub fn parse_vm_config(uuid: &str, raw_xml: &str) -> CoreResult<VmConfig> {
                         .and_then(|d| d.attribute("type"))
                         .unwrap_or("virtiofs")
                         .to_string();
+                    let readonly = child.children().any(|n| n.has_tag_name("readonly"));
                     if !src.is_empty() || !target.is_empty() {
                         shared_folders.push(SharedFolder {
                             source_dir: src,
                             target_tag: target,
                             driver,
+                            readonly,
                         });
                     }
                 }
@@ -636,17 +638,93 @@ pub fn toggle_usb_hostdev(
     }
 }
 
+fn normalize_lexical_path(path: &std::path::Path) -> std::path::PathBuf {
+    use std::path::{Component, PathBuf};
+
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// Validate a host directory path for a `virtiofs` shared folder.
+/// Refuses host root `/` because `virtiofsd` runs as host root under `qemu:///system`.
+pub fn validate_shared_folder_path(source_dir: &str) -> CoreResult<()> {
+    let trimmed = source_dir.trim();
+    if trimmed.is_empty() {
+        return Err(CoreError::Validation(
+            "Shared folder host path cannot be empty.".into(),
+        ));
+    }
+    let raw = std::path::Path::new(trimmed);
+    let lexical = normalize_lexical_path(raw);
+    let canonical = std::fs::canonicalize(raw).unwrap_or_else(|_| lexical.clone());
+    if lexical == std::path::Path::new("/") || canonical == std::path::Path::new("/") {
+        return Err(CoreError::Validation(
+            "Refusing to share host root '/' with a VM: under qemu:///system, virtiofsd runs \
+             as root. Use a dedicated folder such as ~/vm-share/<vm-name> instead."
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Return `true` if `candidate` equals `home` or is an ancestor directory of `home`.
+pub fn is_home_or_ancestor(candidate: &std::path::Path, home: &std::path::Path) -> bool {
+    let cand_norm = normalize_lexical_path(candidate);
+    let home_norm = normalize_lexical_path(home);
+    cand_norm == home_norm || home_norm.starts_with(&cand_norm)
+}
+
+/// Return a warning message if `source_dir` is `$HOME` or an ancestor of `$HOME`.
+pub fn shared_folder_home_warning(source_dir: &str, vm_name: &str) -> Option<String> {
+    let home_raw = std::path::PathBuf::from(std::env::var_os("HOME")?);
+    let home = std::fs::canonicalize(&home_raw).unwrap_or(home_raw);
+    let cand_raw = std::path::Path::new(source_dir.trim());
+    let cand = std::fs::canonicalize(cand_raw).unwrap_or_else(|_| cand_raw.to_path_buf());
+    if is_home_or_ancestor(&cand, &home) {
+        let safe_name = if vm_name.trim().is_empty() {
+            "vm"
+        } else {
+            vm_name.trim()
+        };
+        Some(format!(
+            "Sharing '{}' exposes your home directory (including SSH keys, browser profiles, \
+             and shell rc files) to root-level access from inside the guest via virtiofsd.\n\n\
+             Use a dedicated folder such as ~/vm-share/{safe_name} instead (and consider \
+             mounting shared host filesystems with nosuid,nodev).",
+            cand.display()
+        ))
+    } else {
+        None
+    }
+}
+
 /// Add a `virtiofs` shared folder and ensure shared `memfd` memory backing exists.
 pub fn add_shared_folder(xml: &str, folder: &SharedFolder) -> CoreResult<String> {
+    validate_shared_folder_path(&folder.source_dir)?;
     let with_memfd = ensure_memfd_shared_backing(xml)?;
+    let ro_xml = if folder.readonly {
+        "      <readonly/>\n"
+    } else {
+        ""
+    };
     let snippet = format!(
         "    <filesystem type='mount' accessmode='passthrough'>\n\
            <driver type='virtiofs'/>\n\
            <source dir='{}'/>\n\
            <target dir='{}'/>\n\
+         {ro_xml}\
          </filesystem>\n",
-        xml_escape(&folder.source_dir),
-        xml_escape(&folder.target_tag),
+        xml_escape(folder.source_dir.trim()),
+        xml_escape(folder.target_tag.trim()),
     );
     insert_into_devices(&with_memfd, &snippet)
 }
@@ -1023,9 +1101,10 @@ mod tests {
         xml = add_shared_folder(
             &xml,
             &SharedFolder {
-                source_dir: "/home/user/share".into(),
+                source_dir: "/home/user/vm-share/arch".into(),
                 target_tag: "hostshare".into(),
                 driver: "virtiofs".into(),
+                readonly: true,
             },
         )
         .unwrap();
@@ -1050,11 +1129,78 @@ mod tests {
         assert_eq!(cfg.networks[0].queues, Some(6));
         assert_eq!(cfg.usb_devices.len(), 1);
         assert_eq!(cfg.shared_folders.len(), 1);
+        assert!(cfg.shared_folders[0].readonly);
         assert!(cfg.has_memfd_shared);
         assert_eq!(
             cfg.disks[1].source_path.as_deref(),
             Some("/isos/cachyos.iso")
         );
+    }
+
+    #[test]
+    fn shared_folders_enforce_root_refusal_readonly_and_home_warning() {
+        // Refuses host root in normalized forms.
+        for bad in ["/", "///", "/.", "/tmp/.."] {
+            assert!(
+                add_shared_folder(
+                    VIRT_MANAGER_XML,
+                    &SharedFolder {
+                        source_dir: bad.into(),
+                        target_tag: "rootshare".into(),
+                        driver: "virtiofs".into(),
+                        readonly: true,
+                    },
+                )
+                .is_err(),
+                "expected '{bad}' to be rejected"
+            );
+        }
+
+        // Read-only emits <readonly/>, read-write omits it.
+        let ro_xml = add_shared_folder(
+            VIRT_MANAGER_XML,
+            &SharedFolder {
+                source_dir: "/home/alice/vm-share/dev".into(),
+                target_tag: "ro_tag".into(),
+                driver: "virtiofs".into(),
+                readonly: true,
+            },
+        )
+        .unwrap();
+        assert!(ro_xml.contains("<readonly/>"));
+        let ro_cfg = parse_vm_config("u", &ro_xml).unwrap();
+        assert_eq!(ro_cfg.shared_folders.len(), 1);
+        assert!(ro_cfg.shared_folders[0].readonly);
+
+        let rw_xml = add_shared_folder(
+            VIRT_MANAGER_XML,
+            &SharedFolder {
+                source_dir: "/home/alice/vm-share/dev".into(),
+                target_tag: "rw_tag".into(),
+                driver: "virtiofs".into(),
+                readonly: false,
+            },
+        )
+        .unwrap();
+        let rw_cfg = parse_vm_config("u", &rw_xml).unwrap();
+        assert_eq!(rw_cfg.shared_folders.len(), 1);
+        assert!(!rw_cfg.shared_folders[0].readonly);
+
+        // Home and ancestors of home are flagged; dedicated subdirectories are not.
+        let home = std::path::Path::new("/home/alice");
+        assert!(is_home_or_ancestor(
+            std::path::Path::new("/home/alice"),
+            home
+        ));
+        assert!(is_home_or_ancestor(
+            std::path::Path::new("/home/alice/"),
+            home
+        ));
+        assert!(is_home_or_ancestor(std::path::Path::new("/home"), home));
+        assert!(!is_home_or_ancestor(
+            std::path::Path::new("/home/alice/vm-share/dev"),
+            home
+        ));
     }
 
     #[test]

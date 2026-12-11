@@ -7,16 +7,19 @@ use std::sync::Arc;
 
 use gtk4::prelude::*;
 use gtk4::{
-    Align, Box as GtkBox, Button, DropDown, Entry, FileDialog, Label, Orientation, ScrolledWindow,
-    SpinButton, StringList, Switch, TextView, Window, glib,
+    Align, Box as GtkBox, Button, CheckButton, DropDown, Entry, FileDialog, Label, Orientation,
+    ScrolledWindow, SpinButton, StringList, Switch, TextView, Window, glib,
 };
 use vmui_core::capabilities::detect_render_nodes;
 use vmui_core::xml_patch::{
     add_disk, add_shared_folder, parse_vm_config, patch_boot_order, patch_cdrom_iso,
     patch_graphics_3d_gl, patch_memory_mib, patch_network, patch_vcpus, remove_disk,
-    remove_shared_folder, toggle_usb_hostdev, validate_xml_syntax,
+    remove_shared_folder, shared_folder_home_warning, toggle_usb_hostdev,
+    validate_shared_folder_path, validate_xml_syntax,
 };
 use vmui_core::{Backend, DiskDevice, GpuRenderNode, SharedFolder, UsbHostDevice, VmConfig};
+
+use crate::dialogs::confirm_action;
 
 /// Populate `host` with the Edit VM panel for `uuid`. All libvirt I/O happens off the UI thread.
 pub fn populate_edit_panel(
@@ -633,12 +636,32 @@ fn build_editor_ui(
     // 5. Shared Folders (virtiofs) card
     // =========================================================================
     let share_card = section_card("Shared Folders (virtiofs)");
+
+    let sf_warn = Label::new(Some(&format!(
+        "Guest gets root-level access inside any shared folder (virtiofsd runs as host root under \
+         qemu:///system). Keep shares read-only unless needed, use a dedicated folder such as \
+         ~/vm-share/{}, and consider mounting host shares with nosuid,nodev.",
+        cfg.name
+    )));
+    sf_warn.add_css_class("warn-banner");
+    sf_warn.set_halign(Align::Fill);
+    sf_warn.set_xalign(0.0);
+    sf_warn.set_wrap(true);
+    sf_warn.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
+    sf_warn.set_width_chars(0);
+    share_card.append(&sf_warn);
+
     for sf in &cfg.shared_folders {
         let row = GtkBox::new(Orientation::Horizontal, 8);
         row.add_css_class("info-banner");
+        let mode_str = if sf.readonly {
+            "read-only"
+        } else {
+            "read-write"
+        };
         let lbl = Label::new(Some(&format!(
-            "{}  →  tag '{}' ({})",
-            sf.source_dir, sf.target_tag, sf.driver
+            "{}  →  tag '{}' ({}, {})",
+            sf.source_dir, sf.target_tag, sf.driver, mode_str
         )));
         lbl.add_css_class("mono-sm");
         lbl.set_hexpand(true);
@@ -660,7 +683,7 @@ fn build_editor_ui(
 
     let add_sf_row = GtkBox::new(Orientation::Horizontal, 8);
     let sf_dir_entry = Entry::builder()
-        .placeholder_text("/path/on/host")
+        .placeholder_text(format!("~/vm-share/{}", cfg.name))
         .hexpand(true)
         .build();
     let sf_browse = Button::with_label("Browse...");
@@ -685,6 +708,11 @@ fn build_editor_ui(
         .placeholder_text("mount tag (e.g. hostshare)")
         .width_chars(20)
         .build();
+    let sf_ro_check = CheckButton::with_label("Read-only");
+    sf_ro_check.set_active(true);
+    sf_ro_check.set_tooltip_text(Some(
+        "Mount shared folder read-only (<readonly/>). Recommended unless the guest must write files.",
+    ));
     let sf_add_btn = Button::with_label("Add Folder");
     {
         let cur = Rc::clone(&current_xml);
@@ -692,33 +720,69 @@ fn build_editor_ui(
         let err_cb = Rc::clone(&on_error);
         let dir_e = sf_dir_entry.clone();
         let tag_e = sf_tag_entry.clone();
+        let ro_c = sf_ro_check.clone();
+        let parent_w = parent.downgrade();
+        let vm_name = cfg.name.clone();
         sf_add_btn.connect_clicked(move |_| {
             let dir = dir_e.text().trim().to_string();
             let tag = tag_e.text().trim().to_string();
+            let readonly = ro_c.is_active();
             if dir.is_empty() || tag.is_empty() {
                 err_cb("Provide both a host folder path and a guest mount tag.".into());
                 return;
             }
-            match add_shared_folder(
-                &cur.borrow(),
+            if let Err(e) = validate_shared_folder_path(&dir) {
+                err_cb(e.to_string());
+                return;
+            }
+
+            let cur_add = Rc::clone(&cur);
+            let apply_add = Rc::clone(&apply);
+            let err_add = Rc::clone(&err_cb);
+            let dir_add = dir.clone();
+            let tag_add = tag.clone();
+            let do_add = move || match add_shared_folder(
+                &cur_add.borrow(),
                 &SharedFolder {
-                    source_dir: dir,
-                    target_tag: tag.clone(),
+                    source_dir: dir_add.clone(),
+                    target_tag: tag_add.clone(),
                     driver: "virtiofs".into(),
+                    readonly,
                 },
             ) {
-                Ok(patched) => apply(
+                Ok(patched) => apply_add(
                     patched,
-                    format!("Added virtiofs shared folder '{tag}' (with shared memfd backing)."),
+                    format!(
+                        "Added {} virtiofs shared folder '{tag_add}' (with shared memfd backing).",
+                        if readonly { "read-only" } else { "read-write" }
+                    ),
                     true,
                 ),
-                Err(e) => err_cb(e.to_string()),
+                Err(e) => err_add(e.to_string()),
+            };
+
+            if let Some(warning_body) = shared_folder_home_warning(&dir, &vm_name) {
+                if let Some(p) = parent_w.upgrade() {
+                    confirm_action(
+                        &p,
+                        "Share home folder with VM?",
+                        &warning_body,
+                        "Share Anyway",
+                        true,
+                        do_add,
+                    );
+                } else {
+                    err_cb(warning_body);
+                }
+            } else {
+                do_add();
             }
         });
     }
     add_sf_row.append(&sf_dir_entry);
     add_sf_row.append(&sf_browse);
     add_sf_row.append(&sf_tag_entry);
+    add_sf_row.append(&sf_ro_check);
     add_sf_row.append(&sf_add_btn);
     share_card.append(&add_sf_row);
     content.append(&share_card);

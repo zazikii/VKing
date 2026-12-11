@@ -143,6 +143,7 @@ pub struct SharedFolder {
     pub source_dir: String,
     pub target_tag: String,
     pub driver: String,
+    pub readonly: bool,
 }
 
 /// Structured view of editable VM settings parsed from existing XML.
