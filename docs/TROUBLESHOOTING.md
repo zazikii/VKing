@@ -68,7 +68,7 @@ For security, VKing **never** modifies POSIX ACLs automatically on VM start, **n
 sudo mv ~/Downloads/your-image.iso /var/lib/libvirt/images/
 ```
 
-If a dedicated QEMU account (`libvirt-qemu` / `qemu`) is configured and your ISO is in a dedicated folder outside a `0700` `$HOME`, VKing also offers an explicit read-only ACL button on the error banner (naming the exact file and account, and revoking the grant if the VM is deleted).
+If a dedicated QEMU account (`libvirt-qemu` / `qemu`) is configured and your ISO is declared as read-only media (`cdrom` / `<readonly/>`) in a non-hidden folder outside a `0700` `$HOME`, VKing also offers an explicit read-only ACL button on the error banner (naming the exact file and account, persisting the grant in `~/.local/state/vking/acl-grants.tsv`, and revoking it if the VM is deleted — including after restart).
 
 ---
 

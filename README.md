@@ -108,7 +108,7 @@ cd VKing
 ./setup.sh
 ```
 
-`setup.sh` never runs as root (using `sudo` only where required). It installs native dependencies and Rust ≥ 1.92, enables libvirt (`systemd`, `OpenRC`, or `runit`), adds your user to `libvirt` and `kvm`, enables IPv4 forwarding, configures the `default` NAT network and `default` storage pool, opens `virbr0` in **UFW** or **firewalld** if active, checks btrfs CoW on `/var/lib/libvirt/images` (asking before touching anything), and installs `~/.local/bin/vking` plus icon and desktop launcher.
+`setup.sh` never runs as root (using `sudo` only where required). It installs native dependencies and distro `rustup` (falling back to SHA-256-verified `rustup-init` if needed), enables libvirt (`systemd`, `OpenRC`, or `runit`), adds your user to `libvirt` and `kvm`, configures the `default` NAT network and `default` storage pool, opens narrow DHCP/DNS and NAT route rules on `virbr0` in **UFW** or **firewalld** if active (leaving `ip_forward` managed by libvirt), checks btrfs CoW on `/var/lib/libvirt/images` (asking before touching anything), and installs `~/.local/bin/vking` plus icon and desktop launcher.
 
 To update later, open **Settings → Updates** inside VKing (`Ctrl + ,`) for one-click update & restart, or run from a terminal:
 
@@ -181,7 +181,7 @@ VKing probes `/sys/class/drm/renderD*/device/{vendor,driver,boot_vga}` and picks
 3. Register Listener + ScanoutDMABUF2 + Map atomically before RegisterListener completes.
 4. Import DMABUF FDs via GdkDmabufTextureBuilder inside GtkGraphicsOffload -> GtkPicture.
    - If DMABUF import fails, log full fourcc/modifier diagnostics and surface an explicit HUD error.
-5. On 2D D-Bus VMs, map shared framebuffers via ScanoutMap (memmap2) or raw Scanout/Update.
+5. On 2D D-Bus VMs, read shared framebuffers safely via ScanoutMap (pread) or raw Scanout/Update.
 6. Forward physical QNUM scancodes, pointer coordinates, guest resize (SetUIInfo), clipboard and cpal audio.
 ```
 
@@ -258,10 +258,11 @@ cargo run --release -- --iso /path/to/linux-live.iso
 ## Safety and security
 
 - **Never runs as root (and `libvirt` group equivalence).** `vking` exits immediately if `geteuid() == 0`; hypervisor operations go through `libvirtd` via polkit or the `libvirt` group. Keep in mind that membership in the `libvirt` group is **root-equivalent** on the host.
-- **No silent ACL changes.** VKing never runs `setfacl` automatically on VM start, never opens up `$HOME` (or its parents), and refuses to grant ACLs to the shared `nobody` account. When a dedicated QEMU user (`libvirt-qemu` / `qemu`) is configured and `$HOME` is not `0700`, an explicit recovery banner button can grant read-only (`r--`) ISO access (revoked on VM deletion); otherwise VKing instructs you to move the ISO to `/var/lib/libvirt/images/`.
-- **Read-only shared folders by default.** Because `virtiofsd` runs as host root under `qemu:///system`, new `virtiofs` shares default to `<readonly/>`, warn about guest root access, refuse `/`, and require explicit confirmation for `$HOME` or its ancestors.
-- **Opt-in, focus-gated clipboard sharing.** Clipboard sync is **off by default** per VM (stored in `<metadata>`) and only forwards host clipboard changes while the VM screen has keyboard focus.
-- **Local-only URIs & validated frames.** VKing v1 rejects remote `--uri` values (accepting only `qemu:///system`, `qemu:///session`, and `test:///default`) and validates QEMU/VNC frame dimensions, `fstat` SHM backing sizes, and `ServerCutText` lengths before mapping or allocating.
+- **No silent ACL changes.** VKing never runs `setfacl` automatically on VM start, never opens up `$HOME` (or its parents), refuses hidden dot-paths (`.ssh`, `.gnupg`, `.config`), and refuses the shared `nobody` account. Only for read-only media (`cdrom` / `<readonly/>`) declared in the VM XML outside a `0700` `$HOME` with a dedicated QEMU user (`libvirt-qemu` / `qemu`) does an explicit banner button offer read-only (`r--`) access, persisting grants in `~/.local/state/vking/acl-grants.tsv` and revoking them on VM deletion (including after restart).
+- **Read-only shared folders by default.** Because `virtiofsd` runs as host root under `qemu:///system`, new `virtiofs` shares default to `<readonly/>` (requires libvirt 11.0+), warn about guest root access, refuse `/`, and require explicit confirmation for `$HOME`, sensitive system directories (`/etc`, `/root`, `/var`, `/boot`, `/proc`, `/sys`, `/dev`, `/run`), and hidden dot-paths.
+- **Opt-in, focus-gated clipboard sharing.** Clipboard sync is **off by default** per VM, stored outside VM XML in `~/.config/vking/clipboard.conf` (so imported VMs cannot opt themselves in), and gates both host-to-guest and guest-to-host sync on VM screen focus.
+- **Local-only URIs & validated frames.** VKing v1 rejects remote `--uri` values (accepting only `qemu:///system`, `qemu:///session`, and `test:///default`), reads D-Bus SHM frames via `pread` (no `mmap` `SIGBUS`), caps total frame size at `8192 × 8192` (256 MiB), and drains oversized VNC `ServerCutText` safely.
+- **Narrow host firewall rules.** When UFW is active, `setup.sh` allows only DHCP (`67/udp`), DNS (`53/udp,tcp`), and NAT route forwarding on `virbr0` without exposing other host ports to VMs.
 - **Explicit destructive confirmations & disk safety.** Force Off, Delete VM, Snapshot Restore and Snapshot Delete always require confirmation; deleting a VM preserves all disk files unless you explicitly check the box listing the exact paths to delete.
 - **Safe test isolation.** `cargo test --workspace` targets libvirt's in-memory `test:///default` driver; live KVM tests only touch domains prefixed with `vking-test-` or `vmui-test-`.
 

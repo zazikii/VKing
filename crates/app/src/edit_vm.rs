@@ -196,7 +196,19 @@ fn build_editor_ui(
                             populate_edit_panel(&h, &p, backend_re, uuid_re, err_cb);
                         }
                     }
-                    Ok(Err(e)) => err_cb(format!("Validation / save failed: {e}")),
+                    Ok(Err(e)) => {
+                        let msg = e.to_string();
+                        if msg.contains("read-only mode") && msg.contains("virtiofs") {
+                            err_cb(
+                                "Your libvirt is older than 11.0 and cannot share folders \
+                                 read-only. Upgrade libvirt to 11.0+ for read-only virtiofs \
+                                 support."
+                                    .into(),
+                            );
+                        } else {
+                            err_cb(format!("Validation / save failed: {msg}"));
+                        }
+                    }
                     Err(_) => {}
                 }
             });

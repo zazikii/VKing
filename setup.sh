@@ -145,6 +145,9 @@ install_packages() {
         # Optional packages whose names vary across Debian/Ubuntu releases
         sudo apt-get install -y swtpm swtpm-tools >/dev/null 2>&1 || warn "Optional package 'swtpm' unavailable in apt (needed for Windows 11 TPM 2.0)."
         sudo apt-get install -y virtiofsd >/dev/null 2>&1 || warn "Optional package 'virtiofsd' unavailable in apt (needed for shared folders)."
+        if ! command -v cargo >/dev/null 2>&1 && ! command -v rustup >/dev/null 2>&1; then
+            sudo apt-get install -y rustup >/dev/null 2>&1 || true
+        fi
 
     elif command -v dnf >/dev/null 2>&1; then
         log "Detected dnf (Fedora / RHEL / Nobara / Alma / Rocky) — installing dependencies..."
@@ -171,6 +174,9 @@ install_packages() {
             jetbrains-mono-fonts
         # Fedora splits QEMU display plugins into subpackages
         sudo dnf install -y qemu-ui-dbus qemu-device-display-virtio-gpu-gl qemu-audio-dbus >/dev/null 2>&1 || true
+        if ! command -v cargo >/dev/null 2>&1 && ! command -v rustup >/dev/null 2>&1; then
+            sudo dnf install -y rustup >/dev/null 2>&1 || true
+        fi
 
     elif command -v zypper >/dev/null 2>&1; then
         log "Detected zypper (openSUSE Tumbleweed / Leap) — installing dependencies..."
@@ -194,6 +200,9 @@ install_packages() {
             acl \
             dmidecode \
             jetbrains-mono-fonts
+        if ! command -v cargo >/dev/null 2>&1 && ! command -v rustup >/dev/null 2>&1; then
+            sudo zypper --non-interactive install --no-recommends rustup >/dev/null 2>&1 || true
+        fi
 
     elif command -v xbps-install >/dev/null 2>&1; then
         log "Detected xbps (Void Linux) — installing dependencies..."
@@ -213,6 +222,9 @@ install_packages() {
             acl \
             dmidecode \
             font-jetbrains-mono-ttf
+        if ! command -v cargo >/dev/null 2>&1 && ! command -v rustup >/dev/null 2>&1; then
+            sudo xbps-install -Sy rustup >/dev/null 2>&1 || true
+        fi
 
     else
         warn "Unrecognized package manager (NixOS / Gentoo / Alpine / custom Linux)."
@@ -233,12 +245,37 @@ ensure_rust_toolchain() {
         fi
         rustup component add rustfmt clippy >/dev/null 2>&1 || true
     elif ! rust_meets_minimum; then
-        if command -v curl >/dev/null 2>&1; then
-            log "Installing Rust stable (>= 1.${MIN_RUST_MINOR}) via rustup.rs..."
-            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable --component rustfmt,clippy
+        if command -v curl >/dev/null 2>&1 && command -v sha256sum >/dev/null 2>&1; then
+            local arch triple tmp_dir base_url
+            arch="$(uname -m)"
+            case "${arch}" in
+                x86_64)  triple="x86_64-unknown-linux-gnu" ;;
+                aarch64) triple="aarch64-unknown-linux-gnu" ;;
+                *)
+                    err "Unsupported architecture '${arch}' for automatic rustup-init download; install rustup via your package manager."
+                    exit 1
+                    ;;
+            esac
+            base_url="https://static.rust-lang.org/rustup/dist/${triple}"
+            tmp_dir="$(mktemp -d)"
+            log "Downloading rustup-init (${triple}) and verifying SHA-256 checksum..."
+            if ! curl --proto '=https' --tlsv1.2 -fsSL "${base_url}/rustup-init" -o "${tmp_dir}/rustup-init" \
+                || ! curl --proto '=https' --tlsv1.2 -fsSL "${base_url}/rustup-init.sha256" -o "${tmp_dir}/rustup-init.sha256"; then
+                rm -rf "${tmp_dir}"
+                err "Failed to download rustup-init or its SHA-256 checksum."
+                exit 1
+            fi
+            if ! (cd "${tmp_dir}" && sha256sum -c rustup-init.sha256); then
+                rm -rf "${tmp_dir}"
+                err "SHA-256 verification of rustup-init failed! Aborting."
+                exit 1
+            fi
+            chmod 755 "${tmp_dir}/rustup-init"
+            "${tmp_dir}/rustup-init" -y --default-toolchain stable --component rustfmt,clippy
+            rm -rf "${tmp_dir}"
             export PATH="${HOME}/.cargo/bin:${PATH}"
         else
-            err "Rust >= 1.${MIN_RUST_MINOR} is required, and neither rustup nor curl was found."
+            err "Rust >= 1.${MIN_RUST_MINOR} is required. Install 'rustup' via your distro package manager."
             exit 1
         fi
     fi
@@ -287,14 +324,9 @@ reload_libvirt_networking() {
 }
 
 ensure_default_network_and_firewall() {
-    # Ensure kernel IPv4 forwarding is enabled persistently for NAT networking.
-    if [[ "$(cat /proc/sys/net/ipv4/ip_forward 2>/dev/null || echo 0)" != "1" ]]; then
-        log "Enabling net.ipv4.ip_forward=1 for VM NAT networking..."
-        echo "net.ipv4.ip_forward = 1" | sudo tee /etc/sysctl.d/99-vking-libvirt.conf >/dev/null
-        sudo sysctl -w net.ipv4.ip_forward=1 >/dev/null 2>&1 || true
-    fi
-
     # Define 'default' NAT network if missing on distros that don't ship it pre-defined.
+    # Libvirt manages net.ipv4.ip_forward automatically when its NAT network starts, so we
+    # intentionally do not install a permanent /etc/sysctl.d forwarding override.
     if command -v virsh >/dev/null 2>&1; then
         if ! sudo virsh net-info default >/dev/null 2>&1; then
             if [[ -f /usr/share/libvirt/networks/default.xml ]]; then
