@@ -1,0 +1,49 @@
+name: Bug Report
+description: Report a crash, display issue, or unexpected behavior in VKing
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting an issue in **VKing**! Please include your GPU driver and libvirt/QEMU details so we can reproduce it quickly.
+
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: A clear, concise description of the bug and what you expected to happen.
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Open VKing
+        2. Click ...
+        3. See error ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: environment
+    attributes:
+      label: Host environment
+      description: Distro, Wayland compositor, GPU + kernel driver, QEMU/libvirt versions, and VKing commit.
+      value: |
+        - OS / Distro: (e.g. CachyOS / Arch Linux)
+        - Compositor: (e.g. Hyprland)
+        - GPU & Driver: (e.g. AMD RX 9070 XT `amdgpu` / NVIDIA RTX 3080 `nvidia`)
+        - QEMU / libvirt: (output of `qemu-system-x86_64 --version && libvirtd --version`)
+        - VKing commit: (output of `git rev-parse --short HEAD`)
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Error output / logs
+      description: Paste any error banner text, terminal output, or `/var/log/libvirt/qemu/<vm>.log`.
+      render: text

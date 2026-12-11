@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Setup script for CachyOS / Arch Linux:
 # - Installs native packages & Rust toolchain
-# - Configures libvirt, user groups, default NAT network, and checks KVM / GPU render nodes / btrfs CoW
-# - Builds, lints, and installs the app (Step 0 probe today; full `vmui` app once the workspace exists)
+# - Configures libvirt, user groups, default NAT network, firewall rules, storage pool, and btrfs CoW
+# - Builds, lints, tests, and installs VKing
 
 set -euo pipefail
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Side-by-side release benchmark for vmui vs virt-manager on CachyOS / Linux.
+# Side-by-side release benchmark for VKing vs virt-manager on CachyOS / Linux.
 # Measures:
 #   - Start-to-usable-VM-list latency (5 runs)
 #   - Resident memory (VmRSS) with no VM screen open

@@ -4,7 +4,9 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Native GTK4 VM manager desktop UI for KVM/QEMU"
+repository.workspace = true
+homepage.workspace = true
+description = "VKing — fast native GTK4 virtual machine manager for KVM/QEMU"
 
 [[bin]]
 name = "vking"

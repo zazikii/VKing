@@ -1,0 +1,26 @@
+name: Feature Request
+description: Suggest a new capability or UX improvement for VKing
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or use case
+      description: What workflow are you trying to accomplish?
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: How would you like VKing to behave?
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Additional context
+      description: Any mockups, XML snippets, or references to libvirt/QEMU features.

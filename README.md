@@ -1,38 +1,78 @@
-<p align="center">
-  <img src="crates/app/assets/vking-logo.png" width="96" height="96" alt="VKing Logo"/>
+<div align="center">
+
+<img src="crates/app/assets/vking-logo.png" width="128" height="128" alt="VKing Logo"/>
+
+# VKing
+
+**A fast, native KVM/QEMU virtual machine manager for Linux.**
+
+Built with Rust, GTK 4, libvirt, and zero-copy QEMU D-Bus DMABUF graphics — zero Electron, zero webviews, zero `virsh` shelling out.
+
+<p>
+  <a href="https://github.com/zazikii/VKing/actions/workflows/ci.yml">
+    <img src="https://github.com/zazikii/VKing/actions/workflows/ci.yml/badge.svg" alt="CI"/>
+  </a>
+  <a href="https://www.rust-lang.org/">
+    <img src="https://img.shields.io/badge/Rust-1.92%2B%20%7C%20Edition%202024-0f172a?logo=rust&logoColor=white" alt="Rust 1.92+"/>
+  </a>
+  <a href="https://gtk.org/">
+    <img src="https://img.shields.io/badge/UI-GTK%204.14%2B-0f172a?logo=gnome&logoColor=white" alt="GTK 4.14+"/>
+  </a>
+  <a href="https://libvirt.org/">
+    <img src="https://img.shields.io/badge/Hypervisor-KVM%20%2F%20QEMU%20%2F%20libvirt-0f172a" alt="KVM / QEMU / libvirt"/>
+  </a>
+  <a href="LICENSE">
+    <img src="https://img.shields.io/badge/License-MIT-38bdf8" alt="MIT License"/>
+  </a>
 </p>
 
-<h1 align="center">VKing</h1>
+[Install](#quick-start-cachyos--arch-linux) ·
+[Features](#features) ·
+[GPU Support](#automatic-gpu--display-support) ·
+[Architecture](#architecture) ·
+[Shortcuts](#keyboard-shortcuts) ·
+[Benchmarks](#performance--benchmarks) ·
+[Contributing](CONTRIBUTING.md)
 
-<p align="center">
-  Fast, native KVM/QEMU virtual machine manager for Linux built with Rust, GTK 4, libvirt, and zero-copy QEMU D-Bus DMABUF display.
-</p>
+</div>
 
 ---
 
-## Fresh CachyOS / Arch Linux Install
+## Why VKing?
+
+- **Instant & lightweight** — Native Rust binary (**4.3 MB** stripped), no garbage collector, no Electron/Tauri/webview overhead, sub-300 ms startup, and ~0% idle CPU when hidden.
+- **Zero-copy local VM display** — Connects directly to QEMU's peer-to-peer D-Bus display via `virDomainOpenGraphicsFD`, importing GPU frames into `GdkDmabufTexture` + `GtkGraphicsOffload` with zero per-frame CPU copies (and explicit, never-silent fallbacks to D-Bus shared memory and VNC).
+- **Zero-friction setup & boot** — Automatically provisions missing libvirt storage pools, starts inactive NAT networks, grants user-owned ISO read ACLs without `sudo`, picks the right GPU render node on AMD/Intel/hybrid/NVIDIA systems, and configures UFW/firewalld `virbr0` rules in `setup.sh`.
+- **100% `virt-manager` compatible** — Existing VMs appear immediately, and editing a VM surgically patches only the changed XML byte spans so comments, `<metadata>`, PCI addresses, namespaces, and `<qemu:override>` blocks survive untouched.
+- **Zaziki UI** — Dark, minimal, keyboard-first GTK 4 interface with all colors, fonts, spacing, and reduced-motion rules isolated in a single swappable CSS file.
+
+---
+
+## Quick Start (CachyOS / Arch Linux)
 
 ### One-command setup & install
 
 ```bash
-git clone https://git.zaziki.dev/Zaziki/VKing.git
+git clone https://github.com/zazikii/VKing.git
 cd VKing
 ./setup.sh
 ```
 
-To update later:
+`setup.sh` never runs as root (calling `sudo` only where needed). It installs official `core`/`extra` packages, initializes Rust stable, enables libvirt, configures user groups (`libvirt`, `kvm`), activates the `default` NAT network and `default` storage pool, opens `virbr0` DHCP/DNS/NAT in UFW or firewalld if active, checks btrfs copy-on-write on `/var/lib/libvirt/images` (explaining the speed vs. checksums trade-off and letting you choose), and installs `~/.local/bin/vking` plus icon & desktop launcher.
+
+### Updating VKing
 
 ```bash
 ./update.sh           # fast git pull + release rebuild + reinstall
-./update.sh --system  # also re-run system/firewall/libvirt setup checks
+./update.sh --system  # also re-run host/firewall/libvirt setup checks
+./update.sh --check   # run fmt, clippy (-D warnings), and tests before install
 ```
 
-`setup.sh` never runs as root (invoking `sudo` only where required), installs all `core`/`extra` dependencies, initializes Rust stable, checks `/dev/kvm`, GPU render nodes (`/dev/dri/renderD*`), libvirt, user groups, the `default` NAT network, and btrfs copy-on-write (explaining the performance vs. checksums trade-off before making any change), then builds and installs `~/.local/bin/vking`, `~/.local/share/icons/hicolor/512x512/apps/vking.png`, and `~/.local/share/applications/vking.desktop`.
-
-### Manual build & run
+<details>
+<summary><strong>Manual build & install steps</strong></summary>
 
 ```bash
-# 1. Install native packages (all from Arch/CachyOS official core/extra repos)
+# 1. Install native dependencies (official Arch / CachyOS core & extra repos)
 sudo pacman -S --needed \
   base-devel pkgconf rustup gtk4 libvirt qemu-desktop \
   edk2-ovmf swtpm virtiofsd dnsmasq iptables-nft usbredir \
@@ -42,14 +82,26 @@ sudo pacman -S --needed \
 rustup default stable
 rustup component add rustfmt clippy
 
-# 3. Enable libvirt, add your user to the libvirt group, and activate default NAT
+# 3. Enable libvirt, group membership, default NAT network, and default storage pool
 sudo systemctl enable --now libvirtd.service
 sudo usermod -aG libvirt,kvm "$USER"
 sudo virsh net-start default || true
 sudo virsh net-autostart default || true
+sudo virsh pool-define-as default dir --target /var/lib/libvirt/images || true
+sudo virsh pool-build default || true
+sudo virsh pool-start default || true
+sudo virsh pool-autostart default || true
+
+# If UFW is active (default on CachyOS), allow VM DHCP/DNS/NAT on virbr0:
+sudo ufw allow in on virbr0 to any port 67 proto udp
+sudo ufw allow in on virbr0 to any port 53
+sudo ufw route allow in on virbr0
+sudo ufw route allow out on virbr0
+sudo ufw reload
+
 # Log out and back in (or run `newgrp libvirt` in the current shell)
 
-# 4. Build, lint, test, and run VKing
+# 4. Verify, build, and launch VKing
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
@@ -57,39 +109,75 @@ cargo build --release --bin vking
 ./target/release/vking
 ```
 
-> **Optional fonts for Zaziki UI:** Headings use `M PLUS Rounded 1c`, body text uses `M PLUS 1p`, and metrics/XML use `JetBrains Mono` (`ttf-jetbrains-mono`). All colours, fonts, spacing, and transitions live in one swappable file: [`crates/app/assets/zaziki-theme.css`](crates/app/assets/zaziki-theme.css).
+</details>
+
+---
+
+## Automatic GPU & Display Support
+
+VKing inspects `/sys/class/drm/renderD*/device/{vendor,driver,boot_vga}` alongside libvirt domain capabilities and picks the best working graphics path automatically — **never falling back silently**:
+
+| Host GPU Configuration | Driver | Automatic Default for Linux VMs |
+|---|---|---|
+| **AMD** (e.g. RX 9070 XT, Radeon iGPU) | `amdgpu` / `radeon` | **D-Bus P2P + 3D VirGL + zero-copy DMABUF** (prefers primary `boot_vga=1` GPU) |
+| **Intel** (Arc or integrated graphics) | `xe` / `i915` | **D-Bus P2P + 3D VirGL + zero-copy DMABUF** |
+| **Hybrid / Dual-GPU** (e.g. NVIDIA + AMD/Intel iGPU) | `nvidia` + Mesa | Automatically binds QEMU to the **AMD/Intel Mesa** render node for **3D VirGL + DMABUF** |
+| **NVIDIA Proprietary Only** (e.g. RTX 3080) | `nvidia` | **D-Bus P2P 2D shared-memory (`ScanoutMap`)** — explicitly explained in UI & Setup Check (proprietary `nvidia` fails QEMU's GBM/EGL render-node init with `EGL_NOT_INITIALIZED`) |
+| **NVIDIA Open-Source** | `nouveau` | **D-Bus P2P + 3D VirGL + DMABUF** |
+| **Legacy / Remote-style VMs** | Any | Native **RFC 6143 VNC** fallback with QEMU Extended Key Event (`-258`) |
+
+> Existing VMs that fail EGL render-node startup get a **one-click recovery button** directly on the error banner (either switching to an available Mesa render node or cleanly transitioning to 2D D-Bus SHM, including libvirt 12 `virtio-vga-gl` and Venus `<qemu:override>` cleanup).
+
+---
+
+## Features
+
+| Area | What's Included |
+|---|---|
+| **VM List & Live Metrics** | Icon + word + muted-color state badge, live CPU %, RAM, disk I/O, and network I/O via one 1 Hz bulk `virConnectGetAllDomainStats` call (paused automatically when hidden). Discovers existing `virt-manager` VMs. |
+| **Power Controls** | Start / Restore Saved, Shut Down (ACPI), Reboot, Pause / Resume, Save State (managed save), Force Off *(confirmed)*, Delete VM *(confirmed, lists exact disk files, keeps disks by default)*. |
+| **VM Screen** | Embedded or chrome-free fullscreen (`F11`), collapsible sidebar (`Ctrl+B`), debounced guest auto-resize, bidirectional clipboard sharing, off-thread `cpal` audio playback with mute toggle, clear `Right Ctrl` capture release, full German ISO / AltGr QNUM scancodes (`ä, ö, ü, ß, @, €, < > |`), and live transport/resolution/FPS HUD. |
+| **4-Step Create VM Wizard** | Pick ISO → Linux or Windows 11 → Resources & btrfs CoW check → Review & Start. Linux defaults: Q35, UEFI, `host-passthrough`, VirtIO disk with dedicated I/O thread (`cache=none`, `io=io_uring`, `discard=unmap`), multi-queue VirtIO NIC (`min(vcpus, 8)`), `memfd` shared memory, VirtIO-GPU 3D/blob, opt-in experimental **Vulkan Venus** (`<qemu:override>`). Windows 11 defaults: Hyper-V enlightenments, TPM 2.0 (`swtpm`), Secure Boot, `virtio-win` ISO prompt, 3D disabled with clear UI notice. |
+| **Surgical Edit VM** | CPU & RAM, Display & 3D Acceleration / Render Node, Disks & Optical Media, Network Interfaces & Queues, USB Host Passthrough, `virtiofs` Shared Folders, Boot Order, and a `JetBrains Mono` Raw XML editor validated via `VIR_DOMAIN_DEFINE_VALIDATE`. |
+| **Snapshots** | List, create, restore *(confirmed)*, and delete *(confirmed)*. |
+| **First-Start Setup Check** | Checks `/dev/kvm`, libvirt daemon, user permissions, `default` network, UFW `virbr0` rules, OVMF UEFI firmware, GPU driver readiness, and btrfs CoW — with one-click copyable fix commands. |
 
 ---
 
 ## Architecture
 
-Cargo workspace with three crates:
+VKing is a three-crate Cargo workspace with strict thread separation:
 
-| Crate | Purpose |
-|---|---|
-| [`crates/core`](crates/core) (`vmui-core`) | Hypervisor `Backend` trait, `LibvirtBackend` (worker thread + isolated `poll(2)` libvirt event loop thread + 1 Hz visibility-gated bulk `virConnectGetAllDomainStats`), span-based surgical XML patcher (`roxmltree`), host capability prober, VM XML builder, and Setup Check. **Zero GTK dependencies.** |
-| [`crates/display`](crates/display) (`vmui-display`) | Native GTK 4 VM screen widget: QEMU P2P D-Bus via `virDomainOpenGraphicsFD` (`SO_PEERCRED` peer UID auth) → zero-copy Linux `GdkDmabufTexture` + `GtkGraphicsOffload`; explicit D-Bus SHM (`ScanoutMap`) and raw-copy fallbacks (never silently hides DMABUF import errors); native RFB 3.8 VNC fallback with QEMU Extended Key Event (`-258`); German QNUM hardware scancodes; dynamic guest resize; bidirectional clipboard; off-thread `cpal` audio playback. |
-| [`crates/app`](crates/app) (`vking`) | GTK 4 Zaziki UI desktop interface (no libadwaita, no webview, no `virsh`/`virt-install` runtime calls). |
+```mermaid
+flowchart LR
+    UI["vking (crates/app)<br/>GTK 4 · Zaziki UI<br/>Never blocks on libvirt"]
+    DISP["vmui-display (crates/display)<br/>GdkDmabufTexture · GtkGraphicsOffload<br/>D-Bus P2P (DMABUF/SHM) · VNC · Audio"]
+    CORE["vmui-core (crates/core)<br/>Zero GTK deps · Backend trait<br/>Surgical XML · Capability Probe"]
+    WORKER["Libvirt Worker Thread<br/>Bulk 1 Hz stats (visibility-gated)<br/>Auto pools · networks · ISO ACLs"]
+    EVENTS["Isolated poll(2) Event Loop<br/>virEventRegisterImpl<br/>Zero GMainContext races"]
+    LIBVIRT[("libvirtd / QEMU<br/>qemu:///system")]
 
-- **UI thread never touches libvirt.** All libvirt operations execute on a dedicated worker thread and push results over `async-channel`.
-- **Event-driven state updates.** An isolated `poll(2)` libvirt event loop (`virEventRegisterImpl` + `virConnectDomainEventRegisterAny`) runs on its own thread (`vking-libvirt-events`), avoiding any contention with GTK4's default `GMainContext` and pushing lifecycle changes from external tools (`virt-manager`, `virsh`) immediately.
-- **Zero-polling hidden idle.** Bulk stats (`virConnectGetAllDomainStats`) run once per second only while the window is visible; when hidden or minimized, the libvirt worker blocks with zero wakeups.
-- **Surgical XML editing.** Editing a VM splices only the byte ranges of changed XML elements, leaving untouched comments, `virt-manager` `<metadata>`, PCI addresses, namespaces, and `<qemu:override>` blocks byte-for-byte intact. Raw XML edits validate via `VIR_DOMAIN_DEFINE_VALIDATE` before saving.
+    UI <-->|"async-channel"| CORE
+    UI --> DISP
+    CORE --> WORKER
+    CORE --> EVENTS
+    WORKER <--> LIBVIRT
+    EVENTS <-->|"Lifecycle push"| LIBVIRT
+    DISP <-->|"virDomainOpenGraphicsFD<br/>SO_PEERCRED P2P D-Bus"| LIBVIRT
+```
 
----
+| Crate | Path | Responsibility |
+|---|---|---|
+| **`vmui-core`** | [`crates/core`](crates/core) | Hypervisor `Backend` trait (libvirt implemented today; ready for future backends like Proxmox), dedicated worker thread, isolated `poll(2)` libvirt event loop, 1 Hz bulk stats, span-based surgical XML patcher (`roxmltree`), GPU/host capability prober, VM builder, and Setup Check. **Zero GTK dependencies.** |
+| **`vmui-display`** | [`crates/display`](crates/display) | Native GTK 4 VM display widget using `qemu-display` + `zbus` (zero-race atomic listener registration for `ScanoutDMABUF2`, `ScanoutDMABUF`, `ScanoutMap`, and `Scanout`), Linux `GdkDmabufTextureBuilder` + `GtkGraphicsOffload`, native RFB 3.8 VNC fallback, German ISO/AltGr QNUM keymap, clipboard sync, and off-thread `cpal` audio. |
+| **`vking`** (`vmui-app`) | [`crates/app`](crates/app) | GTK 4.14+ Zaziki UI shell (no libadwaita, no webviews), VM list, power controls, 4-step wizard, surgical hardware + raw XML editor, snapshots manager, and Setup Check modal. |
 
-## Version 1 Features
+### Zaziki UI Theme
 
-1. **VM list:** Name, icon + word + muted-colour state badge, live CPU %, RAM, disk I/O, and network I/O. Shows existing `virt-manager` VMs alongside VMs created in VKing.
-2. **Power controls:** Start / Restore Saved, Shut Down (ACPI), Reboot, Pause / Resume, Save State (managed save), Force Off (confirmed), and Delete VM (confirmed, listing exact disk file paths and keeping disks by default unless explicitly checked).
-3. **VM screen:** Embedded or chrome-free fullscreen (`F11`), debounced auto-resize to window, bidirectional clipboard sharing, sound with mute toggle, clear `Right Ctrl` capture release key, German ISO / AltGr scancode forwarding (`ä, ö, ü, ß, @, €, < > |`), and live transport/FPS telemetry.
-4. **Create VM (4 steps):** Pick an ISO, choose Linux or Windows 11, adjust resources, and start. Probes host capabilities and downgrades unsupported defaults transparently with notes shown in VM details:
-   - **Linux:** Q35, UEFI, `host-passthrough`, VirtIO disk with dedicated I/O thread (`cache=none`, `io=io_uring`, `discard=unmap`), VirtIO NIC with `min(vcpus, 8)` queues, shared `memfd` backing, VirtIO-GPU `accel3d='yes'` + `blob='on'`, plus an opt-in **Vulkan (Venus) Experimental** toggle using `<qemu:override>`.
-   - **Windows 11:** Hyper-V enlightenments, TPM 2.0 (`swtpm`), Secure Boot, `virtio-win` driver ISO prompt, and 3D acceleration disabled by default (clearly noted in the UI).
-   - **btrfs CoW check:** Detects btrfs with copy-on-write enabled on `/var/lib/libvirt/images`, explains the performance vs. checksums trade-off, and lets you decide.
-5. **Edit VM:** CPU, RAM, disks/ISOs, network & queues, USB host device passthrough, `virtiofs` shared folders, boot order, and a `JetBrains Mono` raw XML editor validated before saving.
-6. **Snapshots:** List, create, restore (confirmed), and delete (confirmed).
-7. **First-start Setup Check:** Verifies KVM, libvirt, permissions, `default` network, UEFI firmware, and btrfs CoW, with one-click copyable fix commands for every issue.
+All colors, fonts, spacing, radii, and reduced-motion rules live in a single swappable stylesheet: [`crates/app/assets/zaziki-theme.css`](crates/app/assets/zaziki-theme.css).
+- Surfaces: near-black surfaces, near-white text, muted semantic colors for status only (always paired with an icon and word).
+- Typography: `M PLUS Rounded 1c` for headings, `M PLUS 1p` for body text, `JetBrains Mono` for metrics and XML.
+- Motion: fast micro-transitions (≤120 ms), expressive empty-state animation only, honoring the system reduced-motion setting.
 
 ---
 
@@ -98,50 +186,70 @@ Cargo workspace with three crates:
 | Shortcut | Action |
 |---|---|
 | `Ctrl + N` | Create new VM |
+| `Ctrl + B` | Toggle VM list sidebar |
 | `Ctrl + F` | Focus VM search filter |
 | `Up` / `Down` | Navigate VM list |
 | `Alt + 1` / `2` / `3` | Switch Screen / Edit / Snapshots tab |
-| `F11` | Toggle fullscreen VM screen |
+| `F11` | Toggle chrome-free fullscreen VM screen |
 | `Right Ctrl` | Release captured mouse & keyboard from VM |
-| `?` | Open keyboard shortcuts dialog |
+| `?` | Open keyboard shortcuts reference |
 | `Escape` | Close modal dialog |
 
 ---
 
 ## Performance & Benchmarks
 
-### Release Build Measurements
+Built with `cargo build --release --bin vking` (LTO thin, stripped binary: **4.3 MB**).
 
-Built with `cargo build --release --bin vking` (stripped binary size: **4.3 MB**).
-
-| Metric | Target | VKing (`test:///default`, macOS arm64 host) | VKing (CachyOS Wayland / Hyprland) | `virt-manager` (same CachyOS machine) |
+| Metric | Target | VKing (`test:///default`, macOS arm64) | VKing (CachyOS Wayland / Hyprland) | `virt-manager` (same CachyOS machine) |
 |---|---|---|---|---|
-| Start to usable VM list | `< 300 ms` | **199.6 ms** median (5 runs: 191.0 – 249.5 ms) | Run `./scripts/bench.sh` on CachyOS | Run `./scripts/bench.sh` on CachyOS |
-| Memory (no VM screen open) | `< 150 MB` | **109.1 MB** median RSS (108.9 – 109.6 MB) | Run `./scripts/bench.sh` on CachyOS | Run `./scripts/bench.sh` on CachyOS |
-| Idle CPU (window hidden) | `~ 0%` | Worker sleeps in blocking `recv()` | Run `./scripts/bench.sh` on CachyOS | Run `./scripts/bench.sh` on CachyOS |
-| UI thread max callback time | `< 8 ms` | **0 stalls > 8 ms** (runtime watchdog enabled) | Verified live via watchdog | — |
-| VM screen (DMABUF) | Monitor Hz, 0 CPU copy | Linux-only (`GdkDmabufTexture`) | Run `step0-probe` / VKing on RX 9070 XT & RTX 3080 | SPICE/VNC baseline |
+| Start to usable VM list | `< 300 ms` | **199.6 ms** median (191.0 – 249.5 ms) | Run `./scripts/bench.sh` | Run `./scripts/bench.sh` |
+| Memory (no VM screen open) | `< 150 MB` | **109.1 MB** median RSS (108.9 – 109.6 MB) | Run `./scripts/bench.sh` | Run `./scripts/bench.sh` |
+| Idle CPU (window hidden) | `~ 0%` | Worker sleeps in blocking `recv()` | Run `./scripts/bench.sh` | Run `./scripts/bench.sh` |
+| UI thread max callback | `< 8 ms` | **0 stalls > 8 ms** (runtime watchdog) | Verified live via watchdog | — |
+| VM screen (DMABUF) | Monitor Hz, 0 CPU copy | Linux-only (`GdkDmabufTexture`) | Run on AMD RX 9070 XT / Mesa GPU | SPICE/VNC baseline |
 
-Run on your CachyOS machine to capture side-by-side numbers against `virt-manager` and verify live DMABUF zero-copy FPS/CPU on RX 9070 XT and RTX 3080:
+<details>
+<summary><strong>Running benchmarks & the standalone Step 0 DMABUF probe</strong></summary>
 
 ```bash
+# Side-by-side startup & RSS benchmark
 ./scripts/bench.sh
-```
 
-And to run the standalone Step 0 DMABUF display probe against a live Linux ISO:
-
-```bash
+# Standalone Step 0 DMABUF display probe (logs DMABUF vs SHM, FPS, and CPU %)
 cd step0-probe
 cargo run --release -- --iso /path/to/linux-live.iso
-# Optional GPU pinning:
-# cargo run --release -- --iso /path/to/linux-live.iso --rendernode /dev/dri/renderD128
+# Optional render node override:
+cargo run --release -- --iso /path/to/linux-live.iso --rendernode /dev/dri/renderD128
 ```
+
+</details>
 
 ---
 
 ## Safety & Testing
 
-- **Never runs as root:** `vking` exits immediately if `geteuid() == 0`.
-- **Confirmation dialogs:** Required before Force Off, Delete VM, Snapshot Restore, and Snapshot Delete.
-- **Disk safety:** Deleting a VM keeps all disk images unless you explicitly tick the checkbox listing the exact paths.
-- **Automated tests:** `cargo test --workspace` runs against libvirt's in-memory `test:///default` driver (no KVM mutation); any live KVM probe strictly requires the `vking-test-` / `vmui-test-` name prefix.
+- **Never runs as root:** `vking` exits immediately if `geteuid() == 0`; libvirt access uses polkit or the `libvirt` group.
+- **Explicit confirmations:** Required before Force Off, Delete VM, Snapshot Restore, and Snapshot Delete.
+- **Disk preservation:** Deleting a VM always keeps disk images unless you explicitly tick the checkbox showing the exact file paths.
+- **Safe automated test suite:** `cargo test --workspace` runs exclusively against libvirt's in-memory `test:///default` driver (never touching real KVM VMs); live probes only touch domains prefixed with `vking-test-` / `vmui-test-`.
+
+---
+
+## Roadmap
+
+**Version 1 (implemented):** Core KVM/QEMU desktop management, zero-copy D-Bus DMABUF/SHM + VNC screen, Linux & Windows 11 wizard, surgical XML editing, snapshots, and host setup check.
+
+**Planned for future versions (out of scope for v1):**
+- PCIe / VFIO GPU passthrough wizard
+- Remote libvirt hosts (`qemu+ssh://`)
+- Additional `Backend` implementations (e.g., Proxmox VE)
+- Live migration
+
+---
+
+## License & Acknowledgments
+
+Released under the [MIT License](LICENSE).
+
+Built on top of [`gtk4-rs`](https://gtk-rs.org/), [`virt`](https://crates.io/crates/virt), [`qemu-display`](https://crates.io/crates/qemu-display), [`zbus`](https://crates.io/crates/zbus), [`roxmltree`](https://crates.io/crates/roxmltree), and [`cpal`](https://crates.io/crates/cpal). QEMU P2P D-Bus integration research was informed by reading the upstream QEMU D-Bus display specification and libvirt documentation (no GPL-3.0 code was copied).
