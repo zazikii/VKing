@@ -1,0 +1,83 @@
+# Troubleshooting
+
+## VM gets no IP address (`autoconfiguration failed`)
+
+On distros with **UFW** enabled by default (such as CachyOS or Ubuntu) or **firewalld** (Fedora / openSUSE), the host firewall can block DHCP (`67/68`), DNS (`53`), or NAT forwarding on libvirt's `virbr0` bridge.
+
+### UFW (CachyOS / Arch / Ubuntu / Mint)
+
+```bash
+sudo ufw allow in on virbr0
+sudo ufw allow out on virbr0
+sudo ufw route allow in on virbr0
+sudo ufw route allow out on virbr0
+echo 'net.ipv4.ip_forward = 1' | sudo tee /etc/sysctl.d/99-vking-libvirt.conf
+sudo sed -i 's|^#\s*net/ipv4/ip_forward=1|net/ipv4/ip_forward=1|' /etc/ufw/sysctl.conf
+sudo ufw reload
+sudo sysctl -w net.ipv4.ip_forward=1
+sudo systemctl restart libvirtd
+```
+
+Then request a fresh DHCP lease inside the guest (or reboot the VM).
+
+### firewalld (Fedora / RHEL / openSUSE)
+
+```bash
+sudo firewall-cmd --zone=libvirt --add-interface=virbr0 --permanent
+sudo firewall-cmd --reload
+sudo systemctl restart virtnetworkd || sudo systemctl restart libvirtd
+```
+
+### Quick diagnostic check
+
+```bash
+ip a show virbr0
+ps aux | grep '[d]nsmasq'
+cat /proc/sys/net/ipv4/ip_forward
+sudo virsh net-info default
+sudo virsh net-dhcp-leases default
+```
+
+Running `./update.sh --system` (or `./setup.sh`) configures all of these automatically.
+
+---
+
+## `egl: eglInitialize failed: EGL_NOT_INITIALIZED` on NVIDIA
+
+The proprietary NVIDIA kernel driver (`nvidia`) fails QEMU's GBM/EGL render-node initialization under `qemu:///system`.
+
+- **New VMs:** VKing detects `nvidia` automatically and uses **D-Bus P2P 2D shared memory** (or automatically binds to your AMD/Intel iGPU render node if you have a hybrid system).
+- **Existing VMs:** Click the **Switch to 2D D-Bus SHM & Start** (or **Use AMD/Intel GPU & Start**) button directly on VKing's error banner, or toggle **3D Acceleration** off in **Edit → Display & 3D Acceleration**.
+
+---
+
+## `Could not open '/home/.../image.iso': Permission denied`
+
+Libvirt runs QEMU as an unprivileged user (`nobody` on Arch/CachyOS, `libvirt-qemu` on Debian/Ubuntu, `qemu` on Fedora) which cannot traverse `0700` home directories.
+
+VKing fixes this automatically before starting any VM by applying traverse-only (`--x`) POSIX ACLs on user-owned parent directories and read (`r--`) on the ISO using `setfacl` (no `sudo` required). If `setfacl` is not installed, install the `acl` package for your distro or place ISOs in `/var/lib/libvirt/images`.
+
+---
+
+## Libvirt `default` storage pool missing
+
+Fresh Arch/CachyOS and minimal Linux installs often lack a defined `default` storage pool. VKing auto-defines, builds, starts, and autostarts the `default` `dir` storage pool at `/var/lib/libvirt/images` via libvirt's native API the first time you create a VM.
+
+---
+
+## btrfs Copy-on-Write (CoW) on `/var/lib/libvirt/images`
+
+VM disk images (`.qcow2`) on btrfs with CoW enabled suffer heavy random-write fragmentation.
+
+- **Trade-off:** Disabling CoW (`sudo chattr +C /var/lib/libvirt/images`) makes VM disk I/O significantly faster and avoids fragmentation, but disables btrfs data checksums for newly created files inside that folder.
+- VKing detects btrfs CoW in both `setup.sh` and the Create VM wizard and lets you decide before changing anything. Note that `chattr +C` only affects *newly created* files.
+
+---
+
+## Permission denied connecting to `qemu:///system`
+
+Never run `vking` as root. Add your regular user to the `libvirt` and `kvm` groups, then log out and back in:
+
+```bash
+sudo usermod -aG libvirt,kvm "$USER"
+```
