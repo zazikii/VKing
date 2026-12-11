@@ -5,7 +5,6 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 description = "Core VM management logic and libvirt backend for VKing (no GTK)"
 
 [dependencies]

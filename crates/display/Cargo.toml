@@ -5,7 +5,6 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 description = "GTK4 VM display widget for VKing (QEMU P2P D-Bus DMABUF/SHM + VNC fallback)"
 
 [dependencies]

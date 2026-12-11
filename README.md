@@ -31,7 +31,7 @@
 VKing is a lightweight desktop front end for KVM/QEMU through libvirt (`qemu:///system`). There is no Electron, no Tauri, no webview, no libadwaita, and no runtime shelling out to `virsh` or `virt-install`. Existing `virt-manager` VMs show up automatically and keep working in `virt-manager` after being edited in VKing.
 
 > [!IMPORTANT]
-> VKing **never runs as root** (`geteuid() == 0` exits immediately) and **never falls back silently** from DMABUF. Access to libvirt uses the `libvirt` group or polkit, and any GPU driver limitation or DMABUF import error is surfaced explicitly in the UI.
+> VKing **never runs as root** (`geteuid() == 0` exits immediately) and **never falls back silently** from DMABUF. Access to libvirt uses the `libvirt` group or polkit — note that **membership in the `libvirt` group is root-equivalent** on the host, which is what `setup.sh` grants when adding your user to `libvirt`. Any GPU driver limitation or DMABUF import error is surfaced explicitly in the UI.
 
 ## Contents
 
@@ -58,7 +58,7 @@ VKing is a lightweight desktop front end for KVM/QEMU through libvirt (`qemu:///
 | **Never blocks the UI** | All libvirt FFI calls run on a dedicated worker thread over channels; an isolated `poll(2)` event loop pushes VM state changes immediately without polling. |
 | **Zero-polling hidden idle** | Live metrics use a single 1 Hz bulk `virConnectGetAllDomainStats` call only while visible; hidden windows sleep at ~0% CPU. |
 | **Surgical XML editing** | Edits splice only the affected byte spans in existing domain XML, leaving `virt-manager` metadata, comments, namespaces, PCI addresses and `<qemu:override>` blocks byte-for-byte intact. |
-| **Zero-intervention boot** | Automatically provisions missing libvirt storage pools, starts inactive virtual networks, grants user-owned ISO read ACLs without `sudo`, and reconciles GPU/3D XML cleanly. |
+| **Low-friction boot** | Automatically provisions missing libvirt storage pools, starts inactive virtual networks, and reconciles GPU/3D XML cleanly — without silently altering host file ACLs. |
 | **Works on every GPU** | Auto-detects AMD, Intel, hybrid dual-GPU and NVIDIA proprietary drivers, picking zero-copy Mesa DMABUF when available and explicit D-Bus SHM on NVIDIA proprietary-only hosts. |
 | **Works on every Linux distro** | Universal `setup.sh` supports Arch/CachyOS, Debian/Ubuntu/Mint/Pop!_OS, Fedora/RHEL/Nobara, openSUSE, Void and generic Linux, including UFW and firewalld NAT rules. |
 | **German keyboard first** | Hardware QNUM XT scancodes preserve ISO keys (`< > |`, AltGr, `ä`, `ö`, `ü`, `ß`, `@`, `€`) with a clear `Right Ctrl` capture release key. |
@@ -71,9 +71,9 @@ VKing is a lightweight desktop front end for KVM/QEMU through libvirt (`qemu:///
 | VM lifecycle | Start, Shut Down (ACPI), Reboot, Pause, Resume, Save State, Force Off, Delete | Native `virt` calls on worker thread; real-time updates from `virConnectDomainEventRegisterAny` |
 | Live telemetry | CPU %, RAM used/total, disk read/write, network RX/TX | One 1 Hz `virConnectGetAllDomainStats` call, paused when window is hidden |
 | VM display | D-Bus P2P DMABUF, D-Bus SHM (`ScanoutMap`), raw copy, RFB 3.8 VNC | `VmPaintable` + `GtkGraphicsOffload`, debounced guest resize, `F11` chrome-free fullscreen, collapsible sidebar (`Ctrl+B`) |
-| Input, clipboard, audio | German ISO/AltGr keyboard, relative/absolute mouse, UTF-8 clipboard, sound | QNUM hardware scancodes, `org.qemu.Display1.Clipboard`, off-thread `cpal` playback with mute toggle |
+| Input, clipboard, audio | German ISO/AltGr keyboard, relative/absolute mouse, opt-in per-VM UTF-8 clipboard, sound | QNUM hardware scancodes, opt-in focus-gated `org.qemu.Display1.Clipboard` (off by default), off-thread `cpal` playback with mute toggle |
 | New VMs (4-step wizard) | Linux & Windows 11 from ISO (`virtio-win` prompt for Windows) | Probes QEMU, libvirt, OVMF, `swtpm`, `io_uring`, GPU drivers and btrfs CoW; explains every downgrade |
-| Hardware editing | CPU, RAM, Display/3D & render node, disks/ISOs, NICs/queues, USB passthrough, `virtiofs` shared folders, boot order | Span-based surgical XML edits (`roxmltree`), plus `JetBrains Mono` raw XML editor validated via `VIR_DOMAIN_DEFINE_VALIDATE` |
+| Hardware editing | CPU, RAM, Display/3D & render node, disks/ISOs, NICs/queues, USB passthrough, `virtiofs` shared folders (read-only by default), boot order | Span-based surgical XML edits (`roxmltree`), plus `JetBrains Mono` raw XML editor validated via `VIR_DOMAIN_DEFINE_VALIDATE` |
 | Snapshots | Internal & external domain snapshots | List, create, confirmed restore and confirmed delete |
 | Host readiness | `/dev/kvm`, `libvirtd`, groups, `default` network, UFW/IPv4 forwarding, OVMF, GPU driver, btrfs CoW | First-start and on-demand Setup Check with exact distro-specific copyable fix commands |
 
@@ -83,7 +83,7 @@ VKing is a lightweight desktop front end for KVM/QEMU through libvirt (`qemu:///
 flowchart LR
     UI["VKing UI (crates/app)<br/>GTK 4 · Zaziki UI"] <-->|"async-channel"| CORE["Core (crates/core)<br/>Backend trait · Surgical XML"]
     UI --> DISP["Display (crates/display)<br/>GdkDmabufTexture · SHM · VNC · Audio"]
-    CORE --> WORKER["Libvirt Worker Thread<br/>Bulk 1 Hz stats · Auto pools/ACLs"]
+    CORE --> WORKER["Libvirt Worker Thread<br/>Bulk 1 Hz stats · Auto pools/networks"]
     CORE --> EVENTS["Isolated poll(2) Event Loop<br/>virEventRegisterImpl"]
     WORKER <--> LIBVIRT[("libvirtd / QEMU<br/>qemu:///system")]
     EVENTS <-->|"Domain lifecycle push"| LIBVIRT
@@ -131,7 +131,7 @@ sudo pacman -S --needed base-devel pkgconf rustup gtk4 libvirt qemu-desktop \
 # Debian / Ubuntu (24.04+) / Linux Mint / Pop!_OS
 sudo apt update && sudo apt install -y build-essential pkg-config curl \
   libgtk-4-dev libvirt-dev libvirt-daemon-system libvirt-clients qemu-system-x86 qemu-utils \
-  ovmf swtpm swtpm-tools virtiofsd dnsmasq-base libusbredirhost-dev libasound2-dev acl dmidecode fonts-jetbrains-mono
+  ovmf swtpm swtpm-tools virtiofsd dnsmasq-base libusbredirhost-dev libusb-1.0-0-dev libasound2-dev acl dmidecode fonts-jetbrains-mono
 
 # Fedora / RHEL / Nobara
 sudo dnf install -y gcc gcc-c++ make pkgconf-pkg-config gtk4-devel libvirt libvirt-devel \
@@ -255,10 +255,12 @@ cargo run --release -- --iso /path/to/linux-live.iso
 
 ## Safety and security
 
-- **Never runs as root.** `vking` exits immediately if `geteuid() == 0`; hypervisor operations go through `libvirtd` via polkit or the `libvirt` group.
-- **Explicit destructive confirmations.** Force Off, Delete VM, Snapshot Restore and Snapshot Delete always require confirmation.
-- **Disk safety.** Deleting a VM preserves all disk files unless you explicitly check the box listing the exact paths to delete.
-- **Minimal user-owned ISO ACLs.** Automatic ISO read access uses `setfacl` only on directories and files owned by your current user (`--x` traverse on parents, `r--` on ISO), never touching system paths or invoking `sudo`.
+- **Never runs as root (and `libvirt` group equivalence).** `vking` exits immediately if `geteuid() == 0`; hypervisor operations go through `libvirtd` via polkit or the `libvirt` group. Keep in mind that membership in the `libvirt` group is **root-equivalent** on the host.
+- **No silent ACL changes.** VKing never runs `setfacl` automatically on VM start, never opens up `$HOME` (or its parents), and refuses to grant ACLs to the shared `nobody` account. When a dedicated QEMU user (`libvirt-qemu` / `qemu`) is configured and `$HOME` is not `0700`, an explicit recovery banner button can grant read-only (`r--`) ISO access (revoked on VM deletion); otherwise VKing instructs you to move the ISO to `/var/lib/libvirt/images/`.
+- **Read-only shared folders by default.** Because `virtiofsd` runs as host root under `qemu:///system`, new `virtiofs` shares default to `<readonly/>`, warn about guest root access, refuse `/`, and require explicit confirmation for `$HOME` or its ancestors.
+- **Opt-in, focus-gated clipboard sharing.** Clipboard sync is **off by default** per VM (stored in `<metadata>`) and only forwards host clipboard changes while the VM screen has keyboard focus.
+- **Local-only URIs & validated frames.** VKing v1 rejects remote `--uri` values (accepting only `qemu:///system`, `qemu:///session`, and `test:///default`) and validates QEMU/VNC frame dimensions, `fstat` SHM backing sizes, and `ServerCutText` lengths before mapping or allocating.
+- **Explicit destructive confirmations & disk safety.** Force Off, Delete VM, Snapshot Restore and Snapshot Delete always require confirmation; deleting a VM preserves all disk files unless you explicitly check the box listing the exact paths to delete.
 - **Safe test isolation.** `cargo test --workspace` targets libvirt's in-memory `test:///default` driver; live KVM tests only touch domains prefixed with `vking-test-` or `vmui-test-`.
 
 See [SECURITY.md](SECURITY.md) for vulnerability reporting and security policy details.
@@ -289,7 +291,7 @@ The automated test suite covers libvirt lifecycle and event push, visibility-gat
 | Path | Responsibility |
 | --- | --- |
 | `crates/core/src/backend.rs` | Hypervisor-agnostic `Backend` trait and `BackendEvent` stream. |
-| `crates/core/src/libvirt/` | Dedicated worker thread, isolated `poll(2)` event loop, bulk stats, auto-pools/networks/ACLs. |
+| `crates/core/src/libvirt/` | Dedicated worker thread, isolated `poll(2)` event loop, bulk stats, local URI guard, auto-pools/networks. |
 | `crates/core/src/xml_patch.rs` | Span-based surgical domain XML editor preserving untouched `virt-manager` XML. |
 | `crates/core/src/capabilities.rs` | Host KVM, OVMF, `io_uring`, GPU driver (`amdgpu`/`xe`/`i915`/`nvidia`), btrfs CoW and QEMU ACL helpers. |
 | `crates/core/src/vm_builder.rs` | Linux, Windows 11 and experimental Venus `<qemu:override>` XML generator. |

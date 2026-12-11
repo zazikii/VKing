@@ -53,9 +53,17 @@ The proprietary NVIDIA kernel driver (`nvidia`) fails QEMU's GBM/EGL render-node
 
 ## `Could not open '/home/.../image.iso': Permission denied`
 
-Libvirt runs QEMU as an unprivileged user (`nobody` on Arch/CachyOS, `libvirt-qemu` on Debian/Ubuntu, `qemu` on Fedora) which cannot traverse `0700` home directories.
+Libvirt runs QEMU as an unprivileged user (`libvirt-qemu` on Debian/Ubuntu, `qemu` on Fedora/openSUSE, or `nobody` by default on Arch/CachyOS) which cannot traverse `0700` home directories.
 
-VKing fixes this automatically before starting any VM by applying traverse-only (`--x`) POSIX ACLs on user-owned parent directories and read (`r--`) on the ISO using `setfacl` (no `sudo` required). If `setfacl` is not installed, install the `acl` package for your distro or place ISOs in `/var/lib/libvirt/images`.
+For security, VKing **never** modifies POSIX ACLs automatically on VM start, **never** opens up `$HOME` (which would expose other files in your home directory to every VM), and **never** grants ACLs to the shared `nobody` account.
+
+**Recommended fix:** move the ISO into libvirt's image directory and point the VM's CD-ROM there:
+
+```bash
+sudo mv ~/Downloads/your-image.iso /var/lib/libvirt/images/
+```
+
+If a dedicated QEMU account (`libvirt-qemu` / `qemu`) is configured and your ISO is in a dedicated folder outside a `0700` `$HOME`, VKing also offers an explicit read-only ACL button on the error banner (naming the exact file and account, and revoking the grant if the VM is deleted).
 
 ---
 
@@ -76,7 +84,7 @@ VM disk images (`.qcow2`) on btrfs with CoW enabled suffer heavy random-write fr
 
 ## Permission denied connecting to `qemu:///system`
 
-Never run `vking` as root. Add your regular user to the `libvirt` and `kvm` groups, then log out and back in:
+Never run `vking` as root. Add your regular user to the `libvirt` and `kvm` groups, then log out and back in (note: membership in the `libvirt` group is root-equivalent on the host):
 
 ```bash
 sudo usermod -aG libvirt,kvm "$USER"

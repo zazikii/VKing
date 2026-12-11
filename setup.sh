@@ -137,6 +137,7 @@ install_packages() {
             ovmf \
             dnsmasq-base \
             libusbredirhost-dev \
+            libusb-1.0-0-dev \
             libasound2-dev \
             acl \
             dmidecode \

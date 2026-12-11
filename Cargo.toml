@@ -13,7 +13,6 @@ edition = "2024"
 rust-version = "1.92"
 license = "MIT"
 repository = "https://github.com/zazikii/VKing"
-homepage = "https://github.com/zazikii/VKing"
 
 [workspace.dependencies]
 async-channel = "2.5"

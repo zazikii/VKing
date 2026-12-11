@@ -6,6 +6,9 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
 
@@ -16,25 +19,27 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install native Linux dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
+            build-essential \
             pkg-config \
             libgtk-4-dev \
             libvirt-dev \
             libusbredirhost-dev \
+            libusb-1.0-0-dev \
             libasound2-dev
 
       - name: Install Rust stable toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           components: rustfmt, clippy
 
       - name: Cache Cargo artifacts
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: Check shell scripts
         run: bash -n setup.sh update.sh scripts/bench.sh
@@ -50,3 +55,21 @@ jobs:
 
       - name: Build release binary
         run: cargo build --release --bin vking
+
+  security-audit:
+    name: Cargo Audit
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      checks: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Audit Cargo.lock against RustSec
+        uses: rustsec/audit-check@858dc40f52ca2b8570b7a997c1c4e35c6fc9a432 # main (node24)
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          # Unmaintained zbus 5 sub-crates merged into zbus 6; waiting on qemu-display zbus 6 support.
+          ignore: RUSTSEC-2026-0370,RUSTSEC-2026-0371,RUSTSEC-2026-0372

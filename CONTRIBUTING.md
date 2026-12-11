@@ -14,7 +14,7 @@ sudo pacman -S --needed base-devel pkgconf rustup gtk4 libvirt usbredir alsa-lib
 ### Ubuntu / Debian (24.04+)
 ```bash
 sudo apt update
-sudo apt install -y build-essential pkg-config libgtk-4-dev libvirt-dev libusbredirhost-dev libasound2-dev
+sudo apt install -y build-essential pkg-config libgtk-4-dev libvirt-dev libusbredirhost-dev libusb-1.0-0-dev libasound2-dev
 ```
 
 ### Fedora

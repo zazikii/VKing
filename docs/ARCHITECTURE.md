@@ -17,7 +17,7 @@ VKing is structured as a three-crate Rust workspace so core virtualization logic
 | GTK 4 Main Thread (UI)        | <=====================> | Libvirt Worker Thread           |
 | - Renders Zaziki UI & screen  |   commands / results    | - Owns virt::connect::Connect   |
 | - Never calls libvirt FFI     |                         | - Runs 1 Hz bulk domain stats   |
-| - > 8 ms callback watchdog    |                         | - Auto-pools, networks & ACLs   |
+| - > 8 ms callback watchdog    |                         | - Auto-pools & networks         |
 +-------------------------------+                         +----------------+----------------+
               ^                                                            ^
               | DisplayEvent                                               | RawLifecycleEvent
