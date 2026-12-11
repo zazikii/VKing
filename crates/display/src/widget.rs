@@ -5,6 +5,8 @@
 use std::cell::{Cell, RefCell};
 use std::net::TcpStream;
 use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use async_channel::Sender;
@@ -35,7 +37,12 @@ pub struct VmDisplayWidget {
 }
 
 impl VmDisplayWidget {
-    pub fn connect(stream: GraphicsStream, on_toggle_fullscreen: impl Fn() + 'static) -> Self {
+    pub fn connect(
+        stream: GraphicsStream,
+        clipboard_sharing: bool,
+        on_toggle_fullscreen: impl Fn() + 'static,
+        on_toggle_clipboard: impl Fn(bool) + 'static,
+    ) -> Self {
         let root = GtkBox::new(Orientation::Vertical, 0);
         root.set_hexpand(true);
         root.set_vexpand(true);
@@ -45,6 +52,7 @@ impl VmDisplayWidget {
         let audio_ctrl = AudioControl::new();
         let captured = Rc::new(Cell::new(false));
         let auto_resize = Rc::new(Cell::new(true));
+        let clipboard_enabled = Arc::new(AtomicBool::new(clipboard_sharing));
         let alive = Rc::new(Cell::new(true));
 
         // ---------------------------------------------------------------------
@@ -81,6 +89,13 @@ impl VmDisplayWidget {
             resize_toggle.connect_toggled(move |b| ar.set(b.is_active()));
         }
         hud.append(&resize_toggle);
+
+        let clip_toggle = ToggleButton::with_label("Share clipboard");
+        clip_toggle.set_active(clipboard_sharing);
+        clip_toggle.set_tooltip_text(Some(
+            "Share clipboard with this VM (off by default; host clipboard is only forwarded while the VM screen has keyboard focus)",
+        ));
+        hud.append(&clip_toggle);
 
         let mute_toggle = ToggleButton::with_label("Sound");
         mute_toggle.set_active(true);
@@ -298,20 +313,50 @@ impl VmDisplayWidget {
         }
         picture.add_controller(scroll_ctrl);
 
-        // Host clipboard -> guest sync
+        // Host clipboard -> guest sync (opt-in per VM, focus-gated to the VM screen)
         let host_clipboard = display.clipboard();
         let last_guest_clip = Rc::new(RefCell::new(String::new()));
+        {
+            let clip_flag = Arc::clone(&clipboard_enabled);
+            let tx = input_tx.clone();
+            let last_gc = Rc::clone(&last_guest_clip);
+            clip_toggle.connect_toggled(move |b| {
+                let on = b.is_active();
+                clip_flag.store(on, Ordering::Relaxed);
+                if !on {
+                    last_gc.borrow_mut().clear();
+                }
+                let _ = tx.try_send(InputCmd::SetClipboardEnabled(on));
+                on_toggle_clipboard(on);
+            });
+        }
         {
             let tx = input_tx.clone();
             let last_gc = Rc::clone(&last_guest_clip);
             let alive_cb = Rc::clone(&alive);
+            let clip_flag = Arc::clone(&clipboard_enabled);
+            let pic_weak = picture.downgrade();
+            let cap_cb = Rc::clone(&captured);
             host_clipboard.connect_changed(move |cb| {
-                if !alive_cb.get() {
+                if !alive_cb.get() || !clip_flag.load(Ordering::Relaxed) {
+                    return;
+                }
+                let screen_focused =
+                    cap_cb.get() || pic_weak.upgrade().is_some_and(|p| p.has_focus());
+                if !screen_focused {
                     return;
                 }
                 let tx = tx.clone();
                 let last_gc = Rc::clone(&last_gc);
+                let clip_flag_done = Arc::clone(&clip_flag);
+                let pic_done = pic_weak.clone();
+                let cap_done = Rc::clone(&cap_cb);
                 cb.read_text_async(gtk4::gio::Cancellable::NONE, move |res| {
+                    let still_focused =
+                        cap_done.get() || pic_done.upgrade().is_some_and(|p| p.has_focus());
+                    if !clip_flag_done.load(Ordering::Relaxed) || !still_focused {
+                        return;
+                    }
                     if let Ok(Some(text)) = res {
                         let s = text.to_string();
                         if *last_gc.borrow() != s {
@@ -391,11 +436,12 @@ impl VmDisplayWidget {
             GraphicsStream::DbusP2p { stream } => {
                 let ev_tx = event_tx.clone();
                 let ac = audio_ctrl;
+                let clip_bg = Arc::clone(&clipboard_enabled);
                 glib::spawn_future_local(async move {
                     match open_p2p_connection(stream).await {
                         Ok(conn) => {
                             if let Err(err) =
-                                run_dbus_session(conn, ev_tx.clone(), input_rx, ac).await
+                                run_dbus_session(conn, ev_tx.clone(), input_rx, ac, clip_bg).await
                             {
                                 log_disconnect(&err);
                                 let _ = ev_tx.send(DisplayEvent::Disconnected(Some(err))).await;
@@ -411,11 +457,12 @@ impl VmDisplayWidget {
             GraphicsStream::DbusAddress { address } => {
                 let ev_tx = event_tx.clone();
                 let ac = audio_ctrl;
+                let clip_bg = Arc::clone(&clipboard_enabled);
                 glib::spawn_future_local(async move {
                     match open_address_connection(&address).await {
                         Ok(conn) => {
                             if let Err(err) =
-                                run_dbus_session(conn, ev_tx.clone(), input_rx, ac).await
+                                run_dbus_session(conn, ev_tx.clone(), input_rx, ac, clip_bg).await
                             {
                                 log_disconnect(&err);
                                 let _ = ev_tx.send(DisplayEvent::Disconnected(Some(err))).await;
@@ -429,14 +476,22 @@ impl VmDisplayWidget {
                 });
             }
             GraphicsStream::VncFd { stream } => {
-                spawn_vnc_session(VncTransport::Unix(stream), event_tx, input_rx);
+                spawn_vnc_session(
+                    VncTransport::Unix(stream),
+                    event_tx,
+                    input_rx,
+                    Arc::clone(&clipboard_enabled),
+                );
             }
             GraphicsStream::VncTcp { host, port } => {
                 let ev_tx = event_tx.clone();
+                let clip_bg = Arc::clone(&clipboard_enabled);
                 let _ = std::thread::Builder::new()
                     .name("vmui-vnc-connect".into())
                     .spawn(move || match TcpStream::connect((host.as_str(), port)) {
-                        Ok(tcp) => spawn_vnc_session(VncTransport::Tcp(tcp), ev_tx, input_rx),
+                        Ok(tcp) => {
+                            spawn_vnc_session(VncTransport::Tcp(tcp), ev_tx, input_rx, clip_bg)
+                        }
                         Err(e) => {
                             let _ = ev_tx.send_blocking(DisplayEvent::Disconnected(Some(format!(
                                 "VNC TCP {host}:{port} connect failed: {e}"
@@ -453,6 +508,7 @@ impl VmDisplayWidget {
             let cb_host = display.clipboard();
             let last_gc = last_guest_clip;
             let alive_ev = Rc::clone(&alive);
+            let clip_ev = Arc::clone(&clipboard_enabled);
             glib::spawn_future_local(async move {
                 while let Ok(ev) = event_rx.recv().await {
                     if !alive_ev.get() {
@@ -466,8 +522,10 @@ impl VmDisplayWidget {
                         DisplayEvent::ScanoutCopy(s) => paint_clone.set_copy_scanout(s),
                         DisplayEvent::UpdateCopy(u) => paint_clone.update_copy(u),
                         DisplayEvent::GuestClipboardText(text) => {
-                            *last_gc.borrow_mut() = text.clone();
-                            cb_host.set_text(&text);
+                            if clip_ev.load(Ordering::Relaxed) {
+                                *last_gc.borrow_mut() = text.clone();
+                                cb_host.set_text(&text);
+                            }
                         }
                         DisplayEvent::Disable => paint_clone.disable(),
                         DisplayEvent::Disconnected(reason) => {

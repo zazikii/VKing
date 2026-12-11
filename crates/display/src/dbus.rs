@@ -4,6 +4,7 @@
 
 use std::os::fd::AsFd;
 use std::os::unix::net::UnixStream;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_channel::{Receiver, Sender};
@@ -41,6 +42,7 @@ pub enum InputCmd {
     MouseRelease(MouseButton),
     MouseWheel(MouseButton),
     ResizeGuest { width: u32, height: u32 },
+    SetClipboardEnabled(bool),
     HostClipboardChanged(String),
     SendCtrlAltDel,
 }
@@ -277,6 +279,7 @@ struct DbusClipboardHandler {
     proxy: qemu_display::ClipboardProxy<'static>,
     event_tx: Sender<DisplayEvent>,
     host_text: Arc<Mutex<String>>,
+    enabled: Arc<AtomicBool>,
 }
 
 #[async_trait::async_trait]
@@ -285,7 +288,7 @@ impl ClipboardHandler for DbusClipboardHandler {
     async fn unregister(&mut self) {}
 
     async fn grab(&mut self, selection: ClipboardSelection, _serial: u32, mimes: Vec<String>) {
-        if selection != ClipboardSelection::Clipboard {
+        if !self.enabled.load(Ordering::Relaxed) || selection != ClipboardSelection::Clipboard {
             return;
         }
         let wanted = if mimes.iter().any(|m| m == "text/plain;charset=utf-8") {
@@ -296,6 +299,7 @@ impl ClipboardHandler for DbusClipboardHandler {
             return;
         };
         if let Ok((_mime, bytes)) = self.proxy.request(selection, &[wanted]).await
+            && self.enabled.load(Ordering::Relaxed)
             && let Ok(text) = String::from_utf8(bytes)
         {
             if let Ok(mut guard) = self.host_text.lock() {
@@ -315,6 +319,9 @@ impl ClipboardHandler for DbusClipboardHandler {
         _selection: ClipboardSelection,
         _mimes: Vec<String>,
     ) -> qemu_display::Result<(String, Vec<u8>)> {
+        if !self.enabled.load(Ordering::Relaxed) {
+            return Ok(("text/plain;charset=utf-8".to_string(), Vec::new()));
+        }
         let text = self.host_text.lock().map(|g| g.clone()).unwrap_or_default();
         Ok(("text/plain;charset=utf-8".to_string(), text.into_bytes()))
     }
@@ -354,6 +361,7 @@ pub async fn run_dbus_session(
     event_tx: Sender<DisplayEvent>,
     input_rx: Receiver<InputCmd>,
     audio_ctrl: AudioControl,
+    clipboard_enabled: Arc<AtomicBool>,
 ) -> Result<(), String> {
     let _display = Display::new(&main_conn, Option::<&str>::None)
         .await
@@ -402,7 +410,7 @@ pub async fn run_dbus_session(
         .await
         .map_err(|e| format!("Listener D-Bus handshake failed: {e}"))?;
 
-    // Optional bidirectional clipboard.
+    // Optional bidirectional clipboard (gated by per-VM toggle, off by default).
     let host_clipboard_text = Arc::new(Mutex::new(String::new()));
     let clipboard = match Clipboard::new(&main_conn).await {
         Ok(cb) => {
@@ -410,12 +418,16 @@ pub async fn run_dbus_session(
                 proxy: cb.proxy.clone(),
                 event_tx: event_tx.clone(),
                 host_text: Arc::clone(&host_clipboard_text),
+                enabled: Arc::clone(&clipboard_enabled),
             };
             if let Err(e) = cb.register(handler).await {
                 debug!("QEMU clipboard unavailable on this VM: {e}");
                 None
             } else {
-                info!("QEMU D-Bus clipboard sharing active");
+                info!(
+                    enabled = clipboard_enabled.load(Ordering::Relaxed),
+                    "QEMU D-Bus clipboard channel registered"
+                );
                 Some(cb)
             }
         }
@@ -483,7 +495,21 @@ pub async fn run_dbus_session(
                     debug!("Console::SetUIInfo({width}x{height}) ignored: {e}");
                 }
             }
+            InputCmd::SetClipboardEnabled(on) => {
+                clipboard_enabled.store(on, Ordering::Relaxed);
+                if !on {
+                    if let Ok(mut guard) = host_clipboard_text.lock() {
+                        guard.clear();
+                    }
+                    if let Some(cb) = &clipboard {
+                        let _ = cb.proxy.release(ClipboardSelection::Clipboard).await;
+                    }
+                }
+            }
             InputCmd::HostClipboardChanged(text) => {
+                if !clipboard_enabled.load(Ordering::Relaxed) {
+                    continue;
+                }
                 if let Ok(mut guard) = host_clipboard_text.lock() {
                     if *guard == text {
                         continue;

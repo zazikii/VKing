@@ -19,7 +19,7 @@ use vmui_core::capabilities::{
     DEFAULT_STORAGE_DIR, GrantedAcl, check_qemu_acl_eligibility, detect_render_nodes,
     extract_permission_denied_path, grant_qemu_file_read_acl, revoke_qemu_acl,
 };
-use vmui_core::xml_patch::{parse_vm_config, patch_graphics_3d_gl};
+use vmui_core::xml_patch::{parse_vm_config, patch_clipboard_sharing, patch_graphics_3d_gl};
 use vmui_core::{
     APP_NAME, Backend, BackendEvent, LibvirtBackend, VmState, VmStats, VmSummary, format_mib,
     format_rate,
@@ -737,13 +737,17 @@ pub fn build_main_window(
 
                 let (tx, rx) = async_channel::bounded(1);
                 let uuid_bg = connect_uuid.clone();
+                let backend_open = Arc::clone(&backend);
                 std::thread::spawn(move || {
-                    let _ = tx.send_blocking(backend.open_graphics(&uuid_bg));
+                    let _ = tx.send_blocking(backend_open.open_graphics(&uuid_bg));
                 });
 
                 let st_done = Rc::clone(&st);
                 let host_weak = det.screen_host.downgrade();
                 let toggle_fs_cb = Rc::clone(&toggle_fs);
+                let backend_clip = Arc::clone(&backend);
+                let initial_clip = vm.clipboard_sharing;
+                let err_clip = Rc::clone(&err_detail);
                 glib::spawn_future_local(async move {
                     let Ok(result) = rx.recv().await else { return };
                     if st_done.borrow().selected_uuid.as_deref() != Some(connect_uuid.as_str()) {
@@ -758,8 +762,52 @@ pub fn build_main_window(
                     match result {
                         Ok(stream) => {
                             let toggle = Rc::clone(&toggle_fs_cb);
-                            let disp =
-                                vmui_display::VmDisplayWidget::connect(stream, move || toggle());
+                            let st_clip = Rc::clone(&st_done);
+                            let uuid_clip = connect_uuid.clone();
+                            let err_clip = Rc::clone(&err_clip);
+                            let disp = vmui_display::VmDisplayWidget::connect(
+                                stream,
+                                initial_clip,
+                                move || toggle(),
+                                move |enabled| {
+                                    if let Some(v) = st_clip
+                                        .borrow_mut()
+                                        .vms
+                                        .iter_mut()
+                                        .find(|v| v.uuid == uuid_clip)
+                                    {
+                                        v.clipboard_sharing = enabled;
+                                    }
+                                    let b = Arc::clone(&backend_clip);
+                                    let u = uuid_clip.clone();
+                                    let (ptx, prx) = async_channel::bounded(1);
+                                    std::thread::spawn(move || {
+                                        let res = (|| -> vmui_core::CoreResult<()> {
+                                            let xml = b
+                                                .get_vm_xml(&u, true)
+                                                .or_else(|_| b.get_vm_xml(&u, false))?;
+                                            let patched = patch_clipboard_sharing(&xml, enabled)?;
+                                            if let Err(e) = b.define_vm_xml(&patched, true) {
+                                                if e.to_string().contains("unsupported") {
+                                                    b.define_vm_xml(&patched, false)?;
+                                                } else {
+                                                    return Err(e);
+                                                }
+                                            }
+                                            Ok(())
+                                        })();
+                                        let _ = ptx.send_blocking(res);
+                                    });
+                                    let err_c = Rc::clone(&err_clip);
+                                    glib::spawn_future_local(async move {
+                                        if let Ok(Err(e)) = prx.recv().await {
+                                            err_c(format!(
+                                                "Failed to save clipboard sharing preference: {e}"
+                                            ));
+                                        }
+                                    });
+                                },
+                            );
                             host.append(disp.widget());
                             st_done.borrow_mut().active_display = Some((connect_uuid, disp));
                         }

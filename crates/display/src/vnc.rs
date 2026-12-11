@@ -81,11 +81,12 @@ pub fn spawn_vnc_session(
     transport: VncTransport,
     event_tx: Sender<DisplayEvent>,
     input_rx: Receiver<InputCmd>,
+    clipboard_enabled: Arc<AtomicBool>,
 ) {
     let _ = std::thread::Builder::new()
         .name("vmui-vnc".into())
         .spawn(move || {
-            if let Err(err) = run_vnc_blocking(transport, &event_tx, input_rx) {
+            if let Err(err) = run_vnc_blocking(transport, &event_tx, input_rx, clipboard_enabled) {
                 warn!("VNC session ended: {err}");
                 let _ = event_tx.send_blocking(DisplayEvent::Disconnected(Some(err)));
             } else {
@@ -98,6 +99,7 @@ fn run_vnc_blocking(
     mut stream: VncTransport,
     event_tx: &Sender<DisplayEvent>,
     input_rx: Receiver<InputCmd>,
+    clipboard_enabled: Arc<AtomicBool>,
 ) -> Result<(), String> {
     // 1. ProtocolVersion handshake
     let mut ver_buf = [0u8; 12];
@@ -224,6 +226,7 @@ fn run_vnc_blocking(
     let running_in = Arc::clone(&running);
     let ext_key_in = Arc::clone(&has_qemu_ext_key);
     let ext_desk_in = Arc::clone(&has_ext_desktop);
+    let clip_in = Arc::clone(&clipboard_enabled);
     let input_thread = std::thread::Builder::new()
         .name("vmui-vnc-input".into())
         .spawn(move || {
@@ -272,8 +275,16 @@ fn run_vnc_blocking(
                             Ok(())
                         }
                     }
+                    InputCmd::SetClipboardEnabled(on) => {
+                        clip_in.store(on, Ordering::Relaxed);
+                        Ok(())
+                    }
                     InputCmd::HostClipboardChanged(text) => {
-                        send_client_cut_text(&mut writer_for_input, &text)
+                        if clip_in.load(Ordering::Relaxed) {
+                            send_client_cut_text(&mut writer_for_input, &text)
+                        } else {
+                            Ok(())
+                        }
                     }
                     InputCmd::SendCtrlAltDel => {
                         let _ = send_key(
@@ -490,8 +501,10 @@ fn run_vnc_blocking(
                 let len = u32::from_be_bytes([hdr[3], hdr[4], hdr[5], hdr[6]]) as usize;
                 let mut buf = vec![0u8; len.min(1024 * 1024)];
                 stream.read_exact(&mut buf).map_err(|e| e.to_string())?;
-                let text = String::from_utf8_lossy(&buf).into_owned();
-                let _ = event_tx.send_blocking(DisplayEvent::GuestClipboardText(text));
+                if clipboard_enabled.load(Ordering::Relaxed) {
+                    let text = String::from_utf8_lossy(&buf).into_owned();
+                    let _ = event_tx.send_blocking(DisplayEvent::GuestClipboardText(text));
+                }
             }
             other => {
                 return Err(format!("unknown VNC server message type {other}"));
