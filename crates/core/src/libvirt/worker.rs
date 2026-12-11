@@ -938,51 +938,22 @@ fn prepare_domain_for_start(conn: &Connect, dom: &Domain) {
     };
 
     for child in devices.children().filter(|n| n.is_element()) {
-        match child.tag_name().name() {
-            // Auto-start inactive libvirt virtual networks (e.g. 'default') referenced by this VM.
-            "interface" if child.attribute("type") == Some("network") => {
-                if let Some(net_name) = child
-                    .children()
-                    .find(|n| n.has_tag_name("source"))
-                    .and_then(|s| s.attribute("network"))
-                    && let Ok(net) = conn.lookup_network_by_name(net_name)
-                    && !net.is_active().unwrap_or(true)
-                {
-                    if let Err(e) = net.create() {
-                        warn!(network = net_name, "failed to auto-start network: {e}");
-                    } else {
-                        debug!(network = net_name, "auto-started inactive libvirt network");
-                        let _ = net.set_autostart(true);
-                    }
-                }
+        // Auto-start inactive libvirt virtual networks (e.g. 'default') referenced by this VM.
+        if child.tag_name().name() == "interface"
+            && child.attribute("type") == Some("network")
+            && let Some(net_name) = child
+                .children()
+                .find(|n| n.has_tag_name("source"))
+                .and_then(|s| s.attribute("network"))
+            && let Ok(net) = conn.lookup_network_by_name(net_name)
+            && !net.is_active().unwrap_or(true)
+        {
+            if let Err(e) = net.create() {
+                warn!(network = net_name, "failed to auto-start network: {e}");
+            } else {
+                debug!(network = net_name, "auto-started inactive libvirt network");
+                let _ = net.set_autostart(true);
             }
-            // Auto-grant QEMU traverse/read ACLs on user-owned ISOs/disks (e.g. ~/Downloads/*.iso).
-            "disk" if child.attribute("type") == Some("file") => {
-                if let Some(file) = child
-                    .children()
-                    .find(|n| n.has_tag_name("source"))
-                    .and_then(|s| s.attribute("file"))
-                {
-                    let readonly = child.attribute("device") == Some("cdrom")
-                        || child.children().any(|c| c.has_tag_name("readonly"));
-                    crate::capabilities::ensure_qemu_path_accessible(
-                        Path::new(file),
-                        !readonly,
-                        false,
-                    );
-                }
-            }
-            // Auto-grant traverse ACL on parent directories of user-owned virtiofs shared folders.
-            "filesystem" => {
-                if let Some(dir) = child
-                    .children()
-                    .find(|n| n.has_tag_name("source"))
-                    .and_then(|s| s.attribute("dir"))
-                {
-                    crate::capabilities::ensure_qemu_path_accessible(Path::new(dir), false, true);
-                }
-            }
-            _ => {}
         }
     }
 }
@@ -990,26 +961,8 @@ fn prepare_domain_for_start(conn: &Connect, dom: &Domain) {
 fn start_domain_impl(conn: &Connect, uuid: &str) -> CoreResult<()> {
     let dom = lookup_domain(conn, uuid)?;
     prepare_domain_for_start(conn, &dom);
-
-    match dom.create() {
-        Ok(_) => Ok(()),
-        Err(first_err) => {
-            // If a backing file or secondary image still hit `Permission denied`, fix its ACL
-            // automatically when owned by the current user and retry once.
-            let msg = first_err.to_string();
-            if let Some(blocked_path) = crate::capabilities::extract_permission_denied_path(&msg) {
-                let readonly = msg.contains("\"read-only\":true");
-                if crate::capabilities::grant_qemu_file_access(&blocked_path, !readonly).is_ok() {
-                    debug!(
-                        path = %blocked_path.display(),
-                        "granted QEMU ACL after Permission denied; retrying domain start"
-                    );
-                    return dom.create().map(|_| ()).map_err(CoreError::from);
-                }
-            }
-            Err(CoreError::from(first_err))
-        }
-    }
+    dom.create()?;
+    Ok(())
 }
 
 fn pick_unique_volume_name(pool: &StoragePool, requested: &str) -> String {

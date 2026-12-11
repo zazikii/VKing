@@ -16,7 +16,8 @@ use gtk4::{
 };
 use tracing::{info, warn};
 use vmui_core::capabilities::{
-    detect_render_nodes, extract_permission_denied_path, grant_qemu_file_read_acl,
+    DEFAULT_STORAGE_DIR, GrantedAcl, check_qemu_acl_eligibility, detect_render_nodes,
+    extract_permission_denied_path, grant_qemu_file_read_acl, revoke_qemu_acl,
 };
 use vmui_core::xml_patch::{parse_vm_config, patch_graphics_3d_gl};
 use vmui_core::{
@@ -67,6 +68,7 @@ struct AppState {
     loaded_edit_uuid: Option<String>,
     loaded_snap_uuid: Option<String>,
     connection_error: Option<String>,
+    granted_acls: HashMap<String, Vec<GrantedAcl>>,
 }
 
 impl AppState {
@@ -131,6 +133,7 @@ pub fn build_main_window(
         loaded_edit_uuid: None,
         loaded_snap_uuid: None,
         connection_error: None,
+        granted_acls: HashMap::new(),
     }));
 
     let outer = GtkBox::new(Orientation::Vertical, 0);
@@ -957,32 +960,33 @@ pub fn build_main_window(
             }
             let (tx, rx) = async_channel::bounded(1);
             std::thread::spawn(move || {
-                let res = match fix {
+                let res: vmui_core::CoreResult<Option<(String, GrantedAcl)>> = match fix {
                     PendingBannerFix::GpuDisplay {
                         uuid,
                         enable_gl,
                         rendernode,
                         ..
-                    } => (|| -> vmui_core::CoreResult<()> {
+                    } => (|| {
                         let xml = backend
                             .get_vm_xml(&uuid, true)
                             .or_else(|_| backend.get_vm_xml(&uuid, false))?;
                         let patched = patch_graphics_3d_gl(&xml, enable_gl, rendernode.as_deref())?;
                         backend.define_vm_xml(&patched, true)?;
                         backend.start_vm(&uuid)?;
-                        Ok(())
+                        Ok(None)
                     })(),
                     PendingBannerFix::IsoReadAcl {
                         uuid, file_path, ..
-                    } => (|| -> vmui_core::CoreResult<()> {
-                        let summary = grant_qemu_file_read_acl(&file_path)?;
-                        info!("{summary}");
+                    } => (|| {
+                        let granted = grant_qemu_file_read_acl(&file_path)?;
+                        info!("{}", granted.summary);
                         backend.start_vm(&uuid)?;
-                        Ok(())
+                        Ok(Some((uuid, granted)))
                     })(),
                 };
                 let _ = tx.send_blocking(res);
             });
+            let st_done = Rc::clone(&st);
             let err_cb = Rc::clone(&err_cb);
             let sw = Rc::clone(&sw);
             let b_box = b_box.clone();
@@ -990,7 +994,15 @@ pub fn build_main_window(
             let pending = Rc::clone(&pending);
             glib::spawn_future_local(async move {
                 match rx.recv().await {
-                    Ok(Ok(())) => {
+                    Ok(Ok(granted_opt)) => {
+                        if let Some((uuid, grant)) = granted_opt {
+                            st_done
+                                .borrow_mut()
+                                .granted_acls
+                                .entry(uuid)
+                                .or_default()
+                                .push(grant);
+                        }
                         *pending.borrow_mut() = None;
                         if let Some(btn) = b_fix.upgrade() {
                             btn.set_visible(false);
@@ -1030,56 +1042,54 @@ pub fn build_main_window(
                 let (tx, rx) = async_channel::bounded(1);
                 std::thread::spawn(move || {
                     let res = op(backend.as_ref(), &uuid);
-                    let recovery = if let Err(ref e) = res {
-                        let msg = e.to_string();
-                        if msg.contains("EGL_NOT_INITIALIZED")
-                            || msg.contains("render node init failed")
-                        {
-                            let nodes = detect_render_nodes();
-                            let current_rn = backend
-                                .get_vm_xml(&uuid, true)
-                                .ok()
-                                .and_then(|x| parse_vm_config(&uuid, &x).ok())
-                                .and_then(|c| c.graphics_rendernode);
-                            let mesa = nodes
-                                .iter()
-                                .filter(|n| n.supports_virgl_dmabuf())
-                                .min_by_key(|n| (!n.is_boot_vga, n.path.clone()));
-                            if let Some(node) = mesa
-                                && current_rn.as_deref()
-                                    != Some(node.path.to_string_lossy().as_ref())
+                    let err_outcome: Option<(String, Option<PendingBannerFix>)> =
+                        if let Err(ref e) = res {
+                            let msg = e.to_string();
+                            if msg.contains("EGL_NOT_INITIALIZED")
+                                || msg.contains("render node init failed")
                             {
-                                let path = node.path.to_string_lossy().to_string();
-                                Some(PendingBannerFix::GpuDisplay {
-                                    uuid: uuid.clone(),
-                                    enable_gl: true,
-                                    rendernode: Some(path.clone()),
-                                    button_label: format!(
-                                        "Use {} ({path}) & Start",
-                                        node.vendor_name
-                                    ),
-                                })
+                                let nodes = detect_render_nodes();
+                                let current_rn = backend
+                                    .get_vm_xml(&uuid, true)
+                                    .ok()
+                                    .and_then(|x| parse_vm_config(&uuid, &x).ok())
+                                    .and_then(|c| c.graphics_rendernode);
+                                let mesa = nodes
+                                    .iter()
+                                    .filter(|n| n.supports_virgl_dmabuf())
+                                    .min_by_key(|n| (!n.is_boot_vga, n.path.clone()));
+                                let fix = if let Some(node) = mesa
+                                    && current_rn.as_deref()
+                                        != Some(node.path.to_string_lossy().as_ref())
+                                {
+                                    let path = node.path.to_string_lossy().to_string();
+                                    PendingBannerFix::GpuDisplay {
+                                        uuid: uuid.clone(),
+                                        enable_gl: true,
+                                        rendernode: Some(path.clone()),
+                                        button_label: format!(
+                                            "Use {} ({path}) & Start",
+                                            node.vendor_name
+                                        ),
+                                    }
+                                } else {
+                                    PendingBannerFix::GpuDisplay {
+                                        uuid: uuid.clone(),
+                                        enable_gl: false,
+                                        rendernode: None,
+                                        button_label: "Switch to 2D D-Bus SHM & Start".to_string(),
+                                    }
+                                };
+                                Some((msg, Some(fix)))
+                            } else if extract_permission_denied_path(&msg).is_some() {
+                                Some(classify_permission_denied_recovery(&uuid, &msg))
                             } else {
-                                Some(PendingBannerFix::GpuDisplay {
-                                    uuid: uuid.clone(),
-                                    enable_gl: false,
-                                    rendernode: None,
-                                    button_label: "Switch to 2D D-Bus SHM & Start".to_string(),
-                                })
+                                Some((msg, None))
                             }
                         } else {
-                            extract_permission_denied_path(&msg).map(|file_path| {
-                                PendingBannerFix::IsoReadAcl {
-                                    uuid: uuid.clone(),
-                                    file_path,
-                                    button_label: "Grant QEMU ISO Read Access & Start".to_string(),
-                                }
-                            })
-                        }
-                    } else {
-                        None
-                    };
-                    let _ = tx.send_blocking((res, recovery));
+                            None
+                        };
+                    let _ = tx.send_blocking((res.is_ok(), err_outcome));
                 });
                 let err_cb = Rc::clone(&err_cb);
                 let rec_cb = Rc::clone(&rec_cb);
@@ -1089,7 +1099,7 @@ pub fn build_main_window(
                 let pending = Rc::clone(&pending);
                 glib::spawn_future_local(async move {
                     match rx.recv().await {
-                        Ok((Ok(()), _)) => {
+                        Ok((true, _)) => {
                             *pending.borrow_mut() = None;
                             if let Some(btn) = b_fix.upgrade() {
                                 btn.set_visible(false);
@@ -1101,11 +1111,11 @@ pub fn build_main_window(
                                 sw_cb("screen");
                             }
                         }
-                        Ok((Err(e), Some(fix))) => {
-                            rec_cb(e.to_string(), fix);
+                        Ok((false, Some((msg, Some(fix))))) => {
+                            rec_cb(msg, fix);
                         }
-                        Ok((Err(e), None)) => err_cb(e.to_string()),
-                        Err(_) => {}
+                        Ok((false, Some((msg, None)))) => err_cb(msg),
+                        _ => {}
                     }
                 });
             },
@@ -1203,13 +1213,37 @@ pub fn build_main_window(
                 return;
             };
             let err_cb = Rc::clone(&err_cb);
+            let st_del = Rc::clone(&st);
             let vm_uuid = vm.uuid.clone();
             confirm_delete_vm(&win, &vm, move |opts| {
                 let backend = Arc::clone(&backend);
                 let uuid = vm_uuid.clone();
+                let grants_to_revoke: Vec<GrantedAcl> = {
+                    let mut s = st_del.borrow_mut();
+                    let removed = s.granted_acls.remove(&uuid).unwrap_or_default();
+                    // Keep any path still referenced by another VM's active grant.
+                    removed
+                        .into_iter()
+                        .map(|mut g| {
+                            g.paths.retain(|p| {
+                                !s.granted_acls.values().flatten().any(|other| {
+                                    other.qemu_user == g.qemu_user && other.paths.contains(p)
+                                })
+                            });
+                            g
+                        })
+                        .filter(|g| !g.paths.is_empty())
+                        .collect()
+                };
                 let (tx, rx) = async_channel::bounded(1);
                 std::thread::spawn(move || {
-                    let _ = tx.send_blocking(backend.delete_vm(&uuid, opts));
+                    let res = backend.delete_vm(&uuid, opts);
+                    if res.is_ok() {
+                        for grant in &grants_to_revoke {
+                            revoke_qemu_acl(&grant.qemu_user, &grant.paths);
+                        }
+                    }
+                    let _ = tx.send_blocking(res);
                 });
                 let err_cb = Rc::clone(&err_cb);
                 glib::spawn_future_local(async move {
@@ -1246,17 +1280,17 @@ pub fn build_main_window(
                 move |new_uuid, start_error| {
                     st_sel.borrow_mut().selected_uuid = Some(new_uuid.clone());
                     if let Some(err) = start_error {
-                        if let Some(file_path) = extract_permission_denied_path(&err) {
-                            rec_sel(
-                                format!("VM created, but failed to start: {err}"),
-                                PendingBannerFix::IsoReadAcl {
-                                    uuid: new_uuid,
-                                    file_path,
-                                    button_label: "Grant QEMU ISO Read Access & Start".to_string(),
-                                },
-                            );
+                        let base_msg = format!("VM created, but failed to start: {err}");
+                        if extract_permission_denied_path(&err).is_some() {
+                            let (msg, fix) =
+                                classify_permission_denied_recovery(&new_uuid, &base_msg);
+                            if let Some(fix) = fix {
+                                rec_sel(msg, fix);
+                            } else {
+                                err_sel(msg);
+                            }
                         } else {
-                            err_sel(format!("VM created, but failed to start: {err}"));
+                            err_sel(base_msg);
                         }
                     } else {
                         sw_sel("screen");
@@ -1488,6 +1522,41 @@ pub fn build_main_window(
     });
 
     window
+}
+
+fn classify_permission_denied_recovery(
+    uuid: &str,
+    err_msg: &str,
+) -> (String, Option<PendingBannerFix>) {
+    let Some(file_path) = extract_permission_denied_path(err_msg) else {
+        return (err_msg.to_string(), None);
+    };
+    match check_qemu_acl_eligibility(&file_path) {
+        Ok((qemu_user, _)) => {
+            let fname = file_path
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| file_path.display().to_string());
+            let banner = format!(
+                "{err_msg}\nYou can grant dedicated QEMU account '{qemu_user}' read-only access to '{}' \
+                 (or move the file into {DEFAULT_STORAGE_DIR}).",
+                file_path.display()
+            );
+            let fix = PendingBannerFix::IsoReadAcl {
+                uuid: uuid.to_string(),
+                file_path,
+                button_label: format!("Grant '{qemu_user}' read access to '{fname}' & Start"),
+            };
+            (banner, Some(fix))
+        }
+        Err(reason) => {
+            let banner = format!(
+                "{err_msg}\n{reason}\nSafe command: sudo mv '{}' {DEFAULT_STORAGE_DIR}/",
+                file_path.display()
+            );
+            (banner, None)
+        }
+    }
 }
 
 fn current_rss_mb() -> f64 {

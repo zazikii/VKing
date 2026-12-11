@@ -742,9 +742,8 @@ pub fn open_create_vm_wizard(
                                 let msg = e.to_string();
                                 if msg.contains("Permission denied") {
                                     Some(format!(
-                                        "{msg} (Hint: if your ISO is inside your home directory, \
-                                         move it to /var/lib/libvirt/images or grant traverse \
-                                         permission to the QEMU user.)"
+                                        "{msg} (Hint: move the ISO into /var/lib/libvirt/images \
+                                         so QEMU can read it without opening your home directory.)"
                                     ))
                                 } else {
                                     Some(msg)

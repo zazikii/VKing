@@ -237,6 +237,7 @@ pub fn check_btrfs_cow(dir: &Path) -> (bool, bool) {
         return (false, false);
     }
 
+    #[allow(clippy::unnecessary_cast)]
     if statfs_buf.f_type as i64 != BTRFS_SUPER_MAGIC {
         return (false, false);
     }
@@ -297,9 +298,16 @@ pub fn binary_exists(name: &str) -> bool {
     std::env::split_paths(&path_var).any(|dir| dir.join(name).is_file())
 }
 
-/// Detect the system user that libvirt runs QEMU as (Arch/CachyOS defaults to `nobody`).
-pub fn detect_qemu_user() -> String {
-    if let Ok(conf) = std::fs::read_to_string("/etc/libvirt/qemu.conf") {
+/// Record of explicit POSIX ACLs granted for a VM so they can be revoked on deletion.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GrantedAcl {
+    pub qemu_user: String,
+    pub paths: Vec<PathBuf>,
+    pub summary: String,
+}
+
+fn parse_qemu_user_from_sources(qemu_conf: Option<&str>, passwd: Option<&str>) -> Option<String> {
+    if let Some(conf) = qemu_conf {
         for line in conf.lines() {
             let trimmed = line.trim();
             if trimmed.starts_with('#') {
@@ -309,22 +317,32 @@ pub fn detect_qemu_user() -> String {
                 let rest = rest.trim_start();
                 if let Some(val) = rest.strip_prefix('=') {
                     let user = val.trim().trim_matches('"').trim_matches('\'');
-                    if !user.is_empty() && !user.starts_with('+') {
-                        return user.to_string();
+                    if !user.is_empty() && !user.starts_with('+') && user != "nobody" {
+                        return Some(user.to_string());
                     }
                 }
             }
         }
     }
-    if let Ok(passwd) = std::fs::read_to_string("/etc/passwd") {
+    if let Some(passwd) = passwd {
         for candidate in ["libvirt-qemu", "qemu"] {
             let prefix = format!("{candidate}:");
             if passwd.lines().any(|l| l.starts_with(&prefix)) {
-                return candidate.to_string();
+                return Some(candidate.to_string());
             }
         }
     }
-    "nobody".to_string()
+    None
+}
+
+/// Detect the dedicated system user that libvirt runs QEMU as (`libvirt-qemu`, `qemu`, or an
+/// explicit non-`nobody` `user = ...` in `/etc/libvirt/qemu.conf`).
+///
+/// Returns `None` rather than falling back to `nobody`, which is a shared catch-all account.
+pub fn detect_qemu_user() -> Option<String> {
+    let conf = std::fs::read_to_string("/etc/libvirt/qemu.conf").ok();
+    let passwd = std::fs::read_to_string("/etc/passwd").ok();
+    parse_qemu_user_from_sources(conf.as_deref(), passwd.as_deref())
 }
 
 /// Extract the blocked path from a QEMU `Could not open '<path>': Permission denied` error.
@@ -344,36 +362,29 @@ pub fn extract_permission_denied_path(err_msg: &str) -> Option<PathBuf> {
     }
 }
 
-/// Grant libvirt's QEMU user traverse-only (`--x`) POSIX ACLs on user-owned parent
-/// directories and read-only (`r--`) access on `file_path` so ISOs inside `$HOME` can boot
-/// without moving them or running as root.
-pub fn grant_qemu_file_read_acl(file_path: &Path) -> crate::CoreResult<String> {
-    grant_qemu_file_access(file_path, false)
-}
-
-/// Grant libvirt's QEMU user traverse-only (`--x`) POSIX ACLs on user-owned parent
-/// directories and read (`r--`) or read-write (`rw-`) access on `file_path`.
-/// Only modifies entries owned by the current user (`geteuid()`), never requiring root.
-pub fn grant_qemu_file_access(file_path: &Path, writable: bool) -> crate::CoreResult<String> {
-    use std::os::unix::fs::MetadataExt;
-    use std::process::Command;
-
-    if !file_path.exists() {
-        return Err(crate::CoreError::Other(format!(
-            "file does not exist: {}",
-            file_path.display()
-        )));
-    }
-    if !binary_exists("setfacl") {
-        return Err(crate::CoreError::Other(
-            "`setfacl` is not installed (install `acl` or move the ISO to /var/lib/libvirt/images)"
-                .into(),
+/// Pure planner that decides which user-owned ancestor directories may receive a traverse ACL.
+///
+/// Never includes `$HOME` itself or any ancestor of `$HOME`. If `file_path` lies inside `$HOME`
+/// and `$HOME` is not already world-traversable (e.g. `0700` on Arch/CachyOS), refuses with an
+/// explanation instead of weakening `$HOME` isolation.
+fn plan_acl_dirs(
+    file_path: &Path,
+    home_dir: Option<&Path>,
+    is_owned_by_me: impl Fn(&Path) -> bool,
+    home_is_traversable: bool,
+) -> Result<Vec<PathBuf>, String> {
+    if let Some(home) = home_dir
+        && (file_path == home || file_path.starts_with(home))
+        && !home_is_traversable
+    {
+        return Err(format!(
+            "Refusing to add a POSIX ACL to your home directory ({}) because it is restricted \
+             (e.g. mode 0700) and opening it would expose other files to all QEMU VMs. \
+             Move '{}' into {DEFAULT_STORAGE_DIR} (or a dedicated folder outside a 0700 $HOME) instead.",
+            home.display(),
+            file_path.display(),
         ));
     }
-
-    let qemu_user = detect_qemu_user();
-    // SAFETY: `geteuid` is always safe to call and has no preconditions.
-    let my_uid = unsafe { libc::geteuid() };
 
     let mut dirs_to_grant: Vec<PathBuf> = Vec::new();
     let mut cur = file_path.parent();
@@ -381,18 +392,91 @@ pub fn grant_qemu_file_access(file_path: &Path, writable: bool) -> crate::CoreRe
         if dir == Path::new("/") {
             break;
         }
-        if let Ok(meta) = std::fs::metadata(dir)
-            && meta.uid() == my_uid
+        // Never apply an ACL to $HOME itself or any ancestor of $HOME.
+        if let Some(home) = home_dir
+            && (dir == home || home.starts_with(dir))
         {
+            break;
+        }
+        if is_owned_by_me(dir) {
             dirs_to_grant.push(dir.to_path_buf());
         }
         cur = dir.parent();
     }
     dirs_to_grant.reverse();
+    Ok(dirs_to_grant)
+}
+
+/// Check whether VKing can safely grant a read-only POSIX ACL for `file_path` to a dedicated
+/// QEMU account without opening `$HOME` or falling back to `nobody`.
+pub fn check_qemu_acl_eligibility(file_path: &Path) -> Result<(String, Vec<PathBuf>), String> {
+    use std::os::unix::fs::MetadataExt;
+
+    if !file_path.exists() {
+        return Err(format!("file does not exist: {}", file_path.display()));
+    }
+    if !binary_exists("setfacl") {
+        return Err(format!(
+            "`setfacl` is not installed (install `acl` or move '{}' to {DEFAULT_STORAGE_DIR})",
+            file_path.display()
+        ));
+    }
+    let qemu_user = detect_qemu_user().ok_or_else(|| {
+        format!(
+            "No dedicated QEMU user ('libvirt-qemu' or 'qemu') was detected in \
+             /etc/libvirt/qemu.conf or /etc/passwd. VKing refuses to grant file ACLs to the \
+             shared 'nobody' account. Move '{}' to {DEFAULT_STORAGE_DIR} (or configure a \
+             dedicated user in /etc/libvirt/qemu.conf).",
+            file_path.display()
+        )
+    })?;
+
+    // SAFETY: `geteuid` is always safe to call and has no preconditions.
+    let my_uid = unsafe { libc::geteuid() };
+    let home_dir = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .map(|h| std::fs::canonicalize(&h).unwrap_or(h));
+    let canonical_file =
+        std::fs::canonicalize(file_path).unwrap_or_else(|_| file_path.to_path_buf());
+
+    let home_is_traversable = home_dir
+        .as_deref()
+        .and_then(|h| std::fs::metadata(h).ok())
+        .map(|m| (m.mode() & 0o001) != 0)
+        .unwrap_or(false);
+
+    let dirs = plan_acl_dirs(
+        &canonical_file,
+        home_dir.as_deref(),
+        |d| {
+            std::fs::metadata(d)
+                .map(|m| m.uid() == my_uid)
+                .unwrap_or(false)
+        },
+        home_is_traversable,
+    )?;
+
+    Ok((qemu_user, dirs))
+}
+
+/// Explicitly grant a detected dedicated QEMU user traverse-only (`--x`) POSIX ACLs on eligible
+/// non-`$HOME` user-owned parent directories and read-only (`r--`) access on `file_path`.
+///
+/// Never modifies `$HOME` (or its parents), never falls back to `nobody`, and never grants `rw`.
+pub fn grant_qemu_file_read_acl(file_path: &Path) -> crate::CoreResult<GrantedAcl> {
+    use std::os::unix::fs::MetadataExt;
+    use std::process::Command;
+
+    let (qemu_user, dirs_to_grant) =
+        check_qemu_acl_eligibility(file_path).map_err(crate::CoreError::Other)?;
+    // SAFETY: `geteuid` is always safe to call and has no preconditions.
+    let my_uid = unsafe { libc::geteuid() };
+
+    let mut granted_paths: Vec<PathBuf> = Vec::new();
 
     if !dirs_to_grant.is_empty() {
         let out = Command::new("setfacl")
-            .args(["-m", &format!("u:{qemu_user}:x")])
+            .args(["-m", &format!("u:{qemu_user}:x"), "--"])
             .args(&dirs_to_grant)
             .output()
             .map_err(|e| crate::CoreError::Other(format!("failed to run setfacl: {e}")))?;
@@ -403,14 +487,14 @@ pub fn grant_qemu_file_access(file_path: &Path, writable: bool) -> crate::CoreRe
                 stderr.trim()
             )));
         }
+        granted_paths.extend(dirs_to_grant);
     }
 
     if let Ok(meta) = std::fs::metadata(file_path)
         && meta.uid() == my_uid
     {
-        let perms = if writable { "rw" } else { "r" };
         let out = Command::new("setfacl")
-            .args(["-m", &format!("u:{qemu_user}:{perms}")])
+            .args(["-m", &format!("u:{qemu_user}:r"), "--"])
             .arg(file_path)
             .output()
             .map_err(|e| crate::CoreError::Other(format!("failed to run setfacl: {e}")))?;
@@ -422,67 +506,36 @@ pub fn grant_qemu_file_access(file_path: &Path, writable: bool) -> crate::CoreRe
                 stderr.trim()
             )));
         }
+        granted_paths.push(file_path.to_path_buf());
     }
 
-    Ok(format!(
-        "Granted '{qemu_user}' traverse/{} ACL for {}",
-        if writable { "read-write" } else { "read" },
+    let summary = format!(
+        "Granted '{qemu_user}' read-only ACL for {}",
         file_path.display()
-    ))
+    );
+    Ok(GrantedAcl {
+        qemu_user,
+        paths: granted_paths,
+        summary,
+    })
 }
 
-/// Best-effort automatic ACL preparation for user-owned VM files (ISOs, disk images,
-/// and shared folders) before QEMU starts. Safe no-op on non-Linux or system-owned files.
-#[cfg(target_os = "linux")]
-pub fn ensure_qemu_path_accessible(path: &Path, writable: bool, is_dir: bool) {
-    use std::os::unix::fs::MetadataExt;
+/// Best-effort revocation of previously granted POSIX ACL entries (`setfacl -x u:<qemu> -- ...`).
+pub fn revoke_qemu_acl(qemu_user: &str, paths: &[PathBuf]) {
     use std::process::Command;
 
-    if !path.exists() || !binary_exists("setfacl") {
+    if qemu_user.is_empty() || paths.is_empty() || !binary_exists("setfacl") {
         return;
     }
-    // SAFETY: `geteuid` is always safe to call.
-    let my_uid = unsafe { libc::geteuid() };
-
-    let target_owned_by_me = std::fs::metadata(path)
-        .map(|m| m.uid() == my_uid)
-        .unwrap_or(false);
-
-    let mut owned_ancestors: Vec<PathBuf> = Vec::new();
-    let mut cur = if is_dir { Some(path) } else { path.parent() };
-    while let Some(dir) = cur {
-        if dir == Path::new("/") {
-            break;
-        }
-        if let Ok(meta) = std::fs::metadata(dir)
-            && meta.uid() == my_uid
-        {
-            owned_ancestors.push(dir.to_path_buf());
-        }
-        cur = dir.parent();
-    }
-
-    // Nothing owned by our user (e.g. /var/lib/libvirt/images/...) -> let libvirt handle it.
-    if !target_owned_by_me && owned_ancestors.is_empty() {
+    let existing: Vec<&PathBuf> = paths.iter().filter(|p| p.exists()).collect();
+    if existing.is_empty() {
         return;
     }
-
-    if is_dir {
-        let qemu_user = detect_qemu_user();
-        owned_ancestors.reverse();
-        if !owned_ancestors.is_empty() {
-            let _ = Command::new("setfacl")
-                .args(["-m", &format!("u:{qemu_user}:x")])
-                .args(&owned_ancestors)
-                .output();
-        }
-    } else {
-        let _ = grant_qemu_file_access(path, writable);
-    }
+    let _ = Command::new("setfacl")
+        .args(["-x", &format!("u:{qemu_user}"), "--"])
+        .args(&existing)
+        .output();
 }
-
-#[cfg(not(target_os = "linux"))]
-pub fn ensure_qemu_path_accessible(_path: &Path, _writable: bool, _is_dir: bool) {}
 
 #[cfg(test)]
 mod tests {
@@ -547,5 +600,65 @@ mod tests {
             ))
         );
         assert_eq!(extract_permission_denied_path("some other error"), None);
+    }
+
+    #[test]
+    fn detect_qemu_user_refuses_nobody_fallback() {
+        assert_eq!(
+            parse_qemu_user_from_sources(Some("user = \"libvirt-qemu\"\n"), None),
+            Some("libvirt-qemu".into())
+        );
+        // Explicit `nobody` in qemu.conf must be rejected; falls back to dedicated passwd entry if any.
+        assert_eq!(
+            parse_qemu_user_from_sources(
+                Some("user = \"nobody\"\n"),
+                Some("nobody:x:65534:65534::/:/sbin/nologin\n")
+            ),
+            None
+        );
+        // Dedicated account in /etc/passwd is accepted.
+        assert_eq!(
+            parse_qemu_user_from_sources(
+                None,
+                Some("root:x:0:0::/root:/bin/bash\nqemu:x:107:107::/:/sbin/nologin\n")
+            ),
+            Some("qemu".into())
+        );
+        // No dedicated account -> None (never returns "nobody").
+        assert_eq!(
+            parse_qemu_user_from_sources(
+                None,
+                Some("root:x:0:0::/root:/bin/bash\nnobody:x:65534:65534::/:/sbin/nologin\n")
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn acl_planner_never_opens_home_directory() {
+        let home = Path::new("/home/alice");
+        let iso_in_home = Path::new("/home/alice/Downloads/ubuntu.iso");
+
+        // Restricted 0700 $HOME: must refuse instead of adding ACL on $HOME.
+        let err = plan_acl_dirs(iso_in_home, Some(home), |_| true, false).unwrap_err();
+        assert!(err.contains("Refusing to add a POSIX ACL to your home directory"));
+
+        // Already-traversable $HOME (e.g. 0711): only subdirs beneath $HOME are returned, never $HOME or /home.
+        let dirs = plan_acl_dirs(iso_in_home, Some(home), |_| true, true).unwrap();
+        assert_eq!(dirs, vec![PathBuf::from("/home/alice/Downloads")]);
+
+        // Dedicated path outside $HOME: user-owned ancestors outside $HOME are allowed.
+        let outside = Path::new("/srv/isos/linux/arch.iso");
+        let dirs_out = plan_acl_dirs(
+            outside,
+            Some(home),
+            |p| p == Path::new("/srv/isos/linux") || p == Path::new("/srv/isos"),
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            dirs_out,
+            vec![PathBuf::from("/srv/isos"), PathBuf::from("/srv/isos/linux")]
+        );
     }
 }
