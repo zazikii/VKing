@@ -3,6 +3,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
@@ -14,7 +15,9 @@ use gtk4::{
     StackTransitionType, gdk, glib,
 };
 use tracing::{info, warn};
-use vmui_core::capabilities::detect_render_nodes;
+use vmui_core::capabilities::{
+    detect_render_nodes, extract_permission_denied_path, grant_qemu_file_read_acl,
+};
 use vmui_core::xml_patch::{parse_vm_config, patch_graphics_3d_gl};
 use vmui_core::{
     APP_NAME, Backend, BackendEvent, LibvirtBackend, VmState, VmStats, VmSummary, format_mib,
@@ -26,11 +29,28 @@ use crate::theme::bind_reduced_motion;
 use crate::vm_list::{StatusPill, VmRowWidgets, sync_vm_list};
 
 #[derive(Clone)]
-struct PendingGpuFix {
-    uuid: String,
-    enable_gl: bool,
-    rendernode: Option<String>,
-    button_label: String,
+enum PendingBannerFix {
+    GpuDisplay {
+        uuid: String,
+        enable_gl: bool,
+        rendernode: Option<String>,
+        button_label: String,
+    },
+    IsoReadAcl {
+        uuid: String,
+        file_path: PathBuf,
+        button_label: String,
+    },
+}
+
+impl PendingBannerFix {
+    fn button_label(&self) -> &str {
+        match self {
+            Self::GpuDisplay { button_label, .. } | Self::IsoReadAcl { button_label, .. } => {
+                button_label
+            }
+        }
+    }
 }
 
 struct AppState {
@@ -409,14 +429,14 @@ pub fn build_main_window(
         notes_box,
     });
 
-    // Optional one-click recovery payload when QEMU fails EGL/render-node init on an existing VM.
-    let pending_gpu_fix: Rc<RefCell<Option<PendingGpuFix>>> = Rc::new(RefCell::new(None));
+    // Optional one-click recovery payload when QEMU fails EGL or ISO permissions on start.
+    let pending_banner_fix: Rc<RefCell<Option<PendingBannerFix>>> = Rc::new(RefCell::new(None));
 
     let show_error: Rc<dyn Fn(String)> = {
         let b_box = banner_box.downgrade();
         let b_lbl = banner_label.downgrade();
         let b_fix = banner_fix_btn.downgrade();
-        let pending = Rc::clone(&pending_gpu_fix);
+        let pending = Rc::clone(&pending_banner_fix);
         Rc::new(move |msg: String| {
             *pending.borrow_mut() = None;
             if let Some(btn) = b_fix.upgrade() {
@@ -429,14 +449,14 @@ pub fn build_main_window(
         })
     };
 
-    let show_gpu_recovery: Rc<dyn Fn(String, PendingGpuFix)> = {
+    let show_banner_recovery: Rc<dyn Fn(String, PendingBannerFix)> = {
         let b_box = banner_box.downgrade();
         let b_lbl = banner_label.downgrade();
         let b_fix = banner_fix_btn.downgrade();
-        let pending = Rc::clone(&pending_gpu_fix);
-        Rc::new(move |msg: String, fix: PendingGpuFix| {
+        let pending = Rc::clone(&pending_banner_fix);
+        Rc::new(move |msg: String, fix: PendingBannerFix| {
             if let Some(btn) = b_fix.upgrade() {
-                btn.set_label(&fix.button_label);
+                btn.set_label(fix.button_label());
                 btn.set_sensitive(true);
                 btn.set_visible(true);
             }
@@ -889,10 +909,10 @@ pub fn build_main_window(
             .connect_clicked(move |_| sw("snapshots"));
     }
 
-    // One-click GPU display recovery button on the error banner (never silent — explicit user click).
+    // One-click banner recovery button (never silent — explicit user click).
     {
         let st = Rc::clone(&state);
-        let pending = Rc::clone(&pending_gpu_fix);
+        let pending = Rc::clone(&pending_banner_fix);
         let err_cb = Rc::clone(&show_error);
         let sw = Rc::clone(&switch_tab);
         let b_box = banner_box.downgrade();
@@ -910,16 +930,30 @@ pub fn build_main_window(
             }
             let (tx, rx) = async_channel::bounded(1);
             std::thread::spawn(move || {
-                let res = (|| -> vmui_core::CoreResult<()> {
-                    let xml = backend
-                        .get_vm_xml(&fix.uuid, true)
-                        .or_else(|_| backend.get_vm_xml(&fix.uuid, false))?;
-                    let patched =
-                        patch_graphics_3d_gl(&xml, fix.enable_gl, fix.rendernode.as_deref())?;
-                    backend.define_vm_xml(&patched, true)?;
-                    backend.start_vm(&fix.uuid)?;
-                    Ok(())
-                })();
+                let res = match fix {
+                    PendingBannerFix::GpuDisplay {
+                        uuid,
+                        enable_gl,
+                        rendernode,
+                        ..
+                    } => (|| -> vmui_core::CoreResult<()> {
+                        let xml = backend
+                            .get_vm_xml(&uuid, true)
+                            .or_else(|_| backend.get_vm_xml(&uuid, false))?;
+                        let patched = patch_graphics_3d_gl(&xml, enable_gl, rendernode.as_deref())?;
+                        backend.define_vm_xml(&patched, true)?;
+                        backend.start_vm(&uuid)?;
+                        Ok(())
+                    })(),
+                    PendingBannerFix::IsoReadAcl {
+                        uuid, file_path, ..
+                    } => (|| -> vmui_core::CoreResult<()> {
+                        let summary = grant_qemu_file_read_acl(&file_path)?;
+                        info!("{summary}");
+                        backend.start_vm(&uuid)?;
+                        Ok(())
+                    })(),
+                };
                 let _ = tx.send_blocking(res);
             });
             let err_cb = Rc::clone(&err_cb);
@@ -940,7 +974,7 @@ pub fn build_main_window(
                         sw("screen");
                     }
                     Ok(Err(e)) => {
-                        err_cb(format!("Display recovery failed: {e}"));
+                        err_cb(format!("Recovery failed: {e}"));
                     }
                     Err(_) => {}
                 }
@@ -952,10 +986,10 @@ pub fn build_main_window(
     let run_vm_action = {
         let st = Rc::clone(&state);
         let err_cb = Rc::clone(&show_error);
-        let gpu_rec = Rc::clone(&show_gpu_recovery);
+        let rec_cb = Rc::clone(&show_banner_recovery);
         let b_box = banner_box.downgrade();
         let b_fix = banner_fix_btn.downgrade();
-        let pending = Rc::clone(&pending_gpu_fix);
+        let pending = Rc::clone(&pending_banner_fix);
         Rc::new(
             move |op: fn(&dyn Backend, &str) -> vmui_core::CoreResult<()>| {
                 let (backend, uuid) = {
@@ -988,7 +1022,7 @@ pub fn build_main_window(
                                     != Some(node.path.to_string_lossy().as_ref())
                             {
                                 let path = node.path.to_string_lossy().to_string();
-                                Some(PendingGpuFix {
+                                Some(PendingBannerFix::GpuDisplay {
                                     uuid: uuid.clone(),
                                     enable_gl: true,
                                     rendernode: Some(path.clone()),
@@ -998,7 +1032,7 @@ pub fn build_main_window(
                                     ),
                                 })
                             } else {
-                                Some(PendingGpuFix {
+                                Some(PendingBannerFix::GpuDisplay {
                                     uuid: uuid.clone(),
                                     enable_gl: false,
                                     rendernode: None,
@@ -1006,7 +1040,13 @@ pub fn build_main_window(
                                 })
                             }
                         } else {
-                            None
+                            extract_permission_denied_path(&msg).map(|file_path| {
+                                PendingBannerFix::IsoReadAcl {
+                                    uuid: uuid.clone(),
+                                    file_path,
+                                    button_label: "Grant QEMU ISO Read Access & Start".to_string(),
+                                }
+                            })
                         }
                     } else {
                         None
@@ -1014,7 +1054,7 @@ pub fn build_main_window(
                     let _ = tx.send_blocking((res, recovery));
                 });
                 let err_cb = Rc::clone(&err_cb);
-                let gpu_rec = Rc::clone(&gpu_rec);
+                let rec_cb = Rc::clone(&rec_cb);
                 let b_box = b_box.clone();
                 let b_fix = b_fix.clone();
                 let pending = Rc::clone(&pending);
@@ -1030,7 +1070,7 @@ pub fn build_main_window(
                             }
                         }
                         Ok((Err(e), Some(fix))) => {
-                            gpu_rec(e.to_string(), fix);
+                            rec_cb(e.to_string(), fix);
                         }
                         Ok((Err(e), None)) => err_cb(e.to_string()),
                         Err(_) => {}
@@ -1154,6 +1194,7 @@ pub fn build_main_window(
         let win_weak = window.downgrade();
         let st = Rc::clone(&state);
         let err_cb = Rc::clone(&show_error);
+        let rec_cb = Rc::clone(&show_banner_recovery);
         let sw = Rc::clone(&switch_tab);
         Rc::new(move || {
             let Some(win) = win_weak.upgrade() else {
@@ -1166,13 +1207,25 @@ pub fn build_main_window(
             let st_sel = Rc::clone(&st);
             let sw_sel = Rc::clone(&sw);
             let err_sel = Rc::clone(&err_cb);
+            let rec_sel = Rc::clone(&rec_cb);
             crate::create_wizard::open_create_vm_wizard(
                 &win,
                 backend,
                 move |new_uuid, start_error| {
-                    st_sel.borrow_mut().selected_uuid = Some(new_uuid);
+                    st_sel.borrow_mut().selected_uuid = Some(new_uuid.clone());
                     if let Some(err) = start_error {
-                        err_sel(format!("VM created, but failed to start: {err}"));
+                        if let Some(file_path) = extract_permission_denied_path(&err) {
+                            rec_sel(
+                                format!("VM created, but failed to start: {err}"),
+                                PendingBannerFix::IsoReadAcl {
+                                    uuid: new_uuid,
+                                    file_path,
+                                    button_label: "Grant QEMU ISO Read Access & Start".to_string(),
+                                },
+                            );
+                        } else {
+                            err_sel(format!("VM created, but failed to start: {err}"));
+                        }
                     } else {
                         sw_sel("screen");
                     }

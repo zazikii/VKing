@@ -782,6 +782,19 @@ pub fn patch_graphics_3d_gl(
         splices.push((model.range(), replacement));
     }
 
+    // 3. When disabling 3D, drop any stale warning note telling the user to disable 3D.
+    if !enable_gl_3d {
+        for node in doc.descendants().filter(|n| n.is_element()) {
+            if node.tag_name().name() == "fallback-note"
+                && node
+                    .text()
+                    .is_some_and(|t| t.contains("disable 3D Acceleration"))
+            {
+                splices.push((expand_line_range(xml, node.range()), String::new()));
+            }
+        }
+    }
+
     Ok(apply_splices(xml, splices))
 }
 

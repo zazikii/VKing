@@ -285,6 +285,132 @@ pub fn binary_exists(name: &str) -> bool {
     std::env::split_paths(&path_var).any(|dir| dir.join(name).is_file())
 }
 
+/// Detect the system user that libvirt runs QEMU as (Arch/CachyOS defaults to `nobody`).
+pub fn detect_qemu_user() -> String {
+    if let Ok(conf) = std::fs::read_to_string("/etc/libvirt/qemu.conf") {
+        for line in conf.lines() {
+            let trimmed = line.trim();
+            if trimmed.starts_with('#') {
+                continue;
+            }
+            if let Some(rest) = trimmed.strip_prefix("user") {
+                let rest = rest.trim_start();
+                if let Some(val) = rest.strip_prefix('=') {
+                    let user = val.trim().trim_matches('"').trim_matches('\'');
+                    if !user.is_empty() && !user.starts_with('+') {
+                        return user.to_string();
+                    }
+                }
+            }
+        }
+    }
+    if let Ok(passwd) = std::fs::read_to_string("/etc/passwd") {
+        for candidate in ["libvirt-qemu", "qemu"] {
+            let prefix = format!("{candidate}:");
+            if passwd.lines().any(|l| l.starts_with(&prefix)) {
+                return candidate.to_string();
+            }
+        }
+    }
+    "nobody".to_string()
+}
+
+/// Extract the blocked path from a QEMU `Could not open '<path>': Permission denied` error.
+pub fn extract_permission_denied_path(err_msg: &str) -> Option<PathBuf> {
+    if !err_msg.contains("Permission denied") {
+        return None;
+    }
+    let marker = "Could not open '";
+    let start = err_msg.find(marker)? + marker.len();
+    let rest = &err_msg[start..];
+    let end = rest.find('\'')?;
+    let path = &rest[..end];
+    if path.starts_with('/') {
+        Some(PathBuf::from(path))
+    } else {
+        None
+    }
+}
+
+/// Grant libvirt's QEMU user traverse-only (`--x`) POSIX ACLs on user-owned parent
+/// directories and read-only (`r--`) access on `file_path` so ISOs inside `$HOME` can boot
+/// without moving them or running as root.
+pub fn grant_qemu_file_read_acl(file_path: &Path) -> crate::CoreResult<String> {
+    use std::os::unix::fs::MetadataExt;
+    use std::process::Command;
+
+    if !file_path.exists() {
+        return Err(crate::CoreError::Other(format!(
+            "file does not exist: {}",
+            file_path.display()
+        )));
+    }
+    if !binary_exists("setfacl") {
+        return Err(crate::CoreError::Other(
+            "`setfacl` is not installed (install `acl` or move the ISO to /var/lib/libvirt/images)"
+                .into(),
+        ));
+    }
+
+    let qemu_user = detect_qemu_user();
+    // SAFETY: `geteuid` is always safe to call and has no preconditions.
+    let my_uid = unsafe { libc::geteuid() };
+
+    let mut dirs_to_grant: Vec<PathBuf> = Vec::new();
+    let mut cur = file_path.parent();
+    while let Some(dir) = cur {
+        if dir == Path::new("/") {
+            break;
+        }
+        if let Ok(meta) = std::fs::metadata(dir)
+            && meta.uid() == my_uid
+        {
+            dirs_to_grant.push(dir.to_path_buf());
+        }
+        cur = dir.parent();
+    }
+    dirs_to_grant.reverse();
+
+    for dir in &dirs_to_grant {
+        let out = Command::new("setfacl")
+            .args(["-m", &format!("u:{qemu_user}:x")])
+            .arg(dir)
+            .output()
+            .map_err(|e| crate::CoreError::Other(format!("failed to run setfacl: {e}")))?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            return Err(crate::CoreError::Other(format!(
+                "setfacl on '{}' failed: {}",
+                dir.display(),
+                stderr.trim()
+            )));
+        }
+    }
+
+    if let Ok(meta) = std::fs::metadata(file_path)
+        && meta.uid() == my_uid
+    {
+        let out = Command::new("setfacl")
+            .args(["-m", &format!("u:{qemu_user}:r")])
+            .arg(file_path)
+            .output()
+            .map_err(|e| crate::CoreError::Other(format!("failed to run setfacl: {e}")))?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            return Err(crate::CoreError::Other(format!(
+                "setfacl on '{}' failed: {}",
+                file_path.display(),
+                stderr.trim()
+            )));
+        }
+    }
+
+    Ok(format!(
+        "Granted '{qemu_user}' traverse/read ACL for {}",
+        file_path.display()
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -334,5 +460,19 @@ mod tests {
         assert!(caps.virtio_gpu_3d);
         assert!(caps.virtio_gpu_blob);
         assert!(caps.swtpm_available);
+    }
+
+    #[test]
+    fn extracts_iso_path_from_qemu_permission_denied_error() {
+        let err = "libvirt error: error: internal error: process exited while connecting to monitor: \
+                   2026-12-11T19:18:16Z qemu-system-x86_64: -blockdev {\"driver\":\"file\"}: \
+                   Could not open '/home/zaziki/Downloads/ubuntu-26.04.1-live-server-amd64.iso': Permission denied";
+        assert_eq!(
+            extract_permission_denied_path(err),
+            Some(PathBuf::from(
+                "/home/zaziki/Downloads/ubuntu-26.04.1-live-server-amd64.iso"
+            ))
+        );
+        assert_eq!(extract_permission_denied_path("some other error"), None);
     }
 }
