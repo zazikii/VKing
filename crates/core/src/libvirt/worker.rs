@@ -664,7 +664,6 @@ fn summarize_domain(dom: &Domain) -> CoreResult<VmSummary> {
         has_managed_save,
         is_windows_hint: meta.is_windows_hint,
         has_3d_accel: meta.has_3d_accel,
-        clipboard_sharing: meta.clipboard_sharing,
         graphics: meta.graphics,
         disk_paths: meta.disk_paths,
         fallback_notes: meta.fallback_notes,

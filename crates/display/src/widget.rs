@@ -94,7 +94,7 @@ impl VmDisplayWidget {
         let clip_toggle = ToggleButton::with_label("Share clipboard");
         clip_toggle.set_active(clipboard_sharing);
         clip_toggle.set_tooltip_text(Some(
-            "Share clipboard with this VM (off by default; host clipboard is only forwarded while the VM screen has keyboard focus)",
+            "Share clipboard with this VM (off by default, stored locally outside VM XML; both directions require VM screen focus)",
         ));
         hud.append(&clip_toggle);
 
@@ -510,6 +510,8 @@ impl VmDisplayWidget {
             let last_gc = last_guest_clip;
             let alive_ev = Rc::clone(&alive);
             let clip_ev = Arc::clone(&clipboard_enabled);
+            let cap_ev = Rc::clone(&captured);
+            let pic_ev = picture.downgrade();
             glib::spawn_future_local(async move {
                 while let Ok(ev) = event_rx.recv().await {
                     if !alive_ev.get() {
@@ -523,7 +525,9 @@ impl VmDisplayWidget {
                         DisplayEvent::ScanoutCopy(s) => paint_clone.set_copy_scanout(s),
                         DisplayEvent::UpdateCopy(u) => paint_clone.update_copy(u),
                         DisplayEvent::GuestClipboardText(text) => {
-                            if clip_ev.load(Ordering::Relaxed) {
+                            let focused =
+                                cap_ev.get() || pic_ev.upgrade().is_some_and(|p| p.has_focus());
+                            if clip_ev.load(Ordering::Relaxed) && focused {
                                 *last_gc.borrow_mut() = text.clone();
                                 cb_host.set_text(&text);
                             }

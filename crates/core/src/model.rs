@@ -90,7 +90,6 @@ pub struct VmSummary {
     pub has_managed_save: bool,
     pub is_windows_hint: bool,
     pub has_3d_accel: bool,
-    pub clipboard_sharing: bool,
     pub graphics: Vec<GraphicsKind>,
     pub disk_paths: Vec<PathBuf>,
     pub fallback_notes: Vec<String>,
@@ -165,7 +164,6 @@ pub struct VmConfig {
     pub graphics_gl: bool,
     pub graphics_rendernode: Option<String>,
     pub video_accel3d: bool,
-    pub clipboard_sharing: bool,
     pub raw_xml: String,
 }
 

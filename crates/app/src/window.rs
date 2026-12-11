@@ -2,7 +2,7 @@
 //! visibility-gated stats, keyboard shortcuts, and tab host for Screen / Edit / Snapshots.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -19,9 +19,12 @@ use vmui_core::capabilities::{
     DEFAULT_STORAGE_DIR, GrantedAcl, check_qemu_acl_eligibility, detect_render_nodes,
     extract_permission_denied_path, grant_qemu_file_read_acl, revoke_qemu_acl,
 };
-use vmui_core::settings::{AppSettings, detect_repo_dir, load_settings};
+use vmui_core::settings::{
+    AppSettings, detect_repo_dir, load_clipboard_enabled_uuids, load_settings,
+    save_clipboard_enabled_uuids,
+};
 use vmui_core::updater::check_for_updates;
-use vmui_core::xml_patch::{parse_vm_config, patch_clipboard_sharing, patch_graphics_3d_gl};
+use vmui_core::xml_patch::{parse_vm_config, patch_graphics_3d_gl};
 use vmui_core::{
     APP_NAME, APP_VERSION, Backend, BackendEvent, LibvirtBackend, VmState, VmStats, VmSummary,
     format_mib, format_rate,
@@ -71,6 +74,7 @@ struct AppState {
     loaded_snap_uuid: Option<String>,
     connection_error: Option<String>,
     granted_acls: HashMap<String, Vec<GrantedAcl>>,
+    clipboard_enabled_vms: BTreeSet<String>,
 }
 
 impl AppState {
@@ -138,6 +142,7 @@ pub fn build_main_window(
         loaded_snap_uuid: None,
         connection_error: None,
         granted_acls: HashMap::new(),
+        clipboard_enabled_vms: load_clipboard_enabled_uuids(),
     }));
 
     let outer = GtkBox::new(Orientation::Vertical, 0);
@@ -760,8 +765,7 @@ pub fn build_main_window(
                 let st_done = Rc::clone(&st);
                 let host_weak = det.screen_host.downgrade();
                 let toggle_fs_cb = Rc::clone(&toggle_fs);
-                let backend_clip = Arc::clone(&backend);
-                let initial_clip = vm.clipboard_sharing;
+                let initial_clip = st.borrow().clipboard_enabled_vms.contains(&connect_uuid);
                 let default_auto_resize = settings_detail.borrow().default_auto_resize;
                 let err_clip = Rc::clone(&err_detail);
                 glib::spawn_future_local(async move {
@@ -787,33 +791,19 @@ pub fn build_main_window(
                                 default_auto_resize,
                                 move || toggle(),
                                 move |enabled| {
-                                    if let Some(v) = st_clip
-                                        .borrow_mut()
-                                        .vms
-                                        .iter_mut()
-                                        .find(|v| v.uuid == uuid_clip)
-                                    {
-                                        v.clipboard_sharing = enabled;
-                                    }
-                                    let b = Arc::clone(&backend_clip);
-                                    let u = uuid_clip.clone();
+                                    let snapshot = {
+                                        let mut s = st_clip.borrow_mut();
+                                        if enabled {
+                                            s.clipboard_enabled_vms.insert(uuid_clip.clone());
+                                        } else {
+                                            s.clipboard_enabled_vms.remove(&uuid_clip);
+                                        }
+                                        s.clipboard_enabled_vms.clone()
+                                    };
                                     let (ptx, prx) = async_channel::bounded(1);
                                     std::thread::spawn(move || {
-                                        let res = (|| -> vmui_core::CoreResult<()> {
-                                            let xml = b
-                                                .get_vm_xml(&u, true)
-                                                .or_else(|_| b.get_vm_xml(&u, false))?;
-                                            let patched = patch_clipboard_sharing(&xml, enabled)?;
-                                            if let Err(e) = b.define_vm_xml(&patched, true) {
-                                                if e.to_string().contains("unsupported") {
-                                                    b.define_vm_xml(&patched, false)?;
-                                                } else {
-                                                    return Err(e);
-                                                }
-                                            }
-                                            Ok(())
-                                        })();
-                                        let _ = ptx.send_blocking(res);
+                                        let _ = ptx
+                                            .send_blocking(save_clipboard_enabled_uuids(&snapshot));
                                     });
                                     let err_c = Rc::clone(&err_clip);
                                     glib::spawn_future_local(async move {
@@ -1283,11 +1273,13 @@ pub fn build_main_window(
             confirm_delete_vm(&win, &vm, move |opts| {
                 let backend = Arc::clone(&backend);
                 let uuid = vm_uuid.clone();
-                let grants_to_revoke: Vec<GrantedAcl> = {
+                let (grants_to_revoke, updated_clip_prefs) = {
                     let mut s = st_del.borrow_mut();
+                    let removed_clip = s.clipboard_enabled_vms.remove(&uuid);
+                    let clip_snapshot = removed_clip.then(|| s.clipboard_enabled_vms.clone());
                     let removed = s.granted_acls.remove(&uuid).unwrap_or_default();
                     // Keep any path still referenced by another VM's active grant.
-                    removed
+                    let to_revoke: Vec<GrantedAcl> = removed
                         .into_iter()
                         .map(|mut g| {
                             g.paths.retain(|p| {
@@ -1298,7 +1290,8 @@ pub fn build_main_window(
                             g
                         })
                         .filter(|g| !g.paths.is_empty())
-                        .collect()
+                        .collect();
+                    (to_revoke, clip_snapshot)
                 };
                 let (tx, rx) = async_channel::bounded(1);
                 std::thread::spawn(move || {
@@ -1306,6 +1299,9 @@ pub fn build_main_window(
                     if res.is_ok() {
                         for grant in &grants_to_revoke {
                             revoke_qemu_acl(&grant.qemu_user, &grant.paths);
+                        }
+                        if let Some(clip_set) = updated_clip_prefs {
+                            let _ = save_clipboard_enabled_uuids(&clip_set);
                         }
                     }
                     let _ = tx.send_blocking(res);

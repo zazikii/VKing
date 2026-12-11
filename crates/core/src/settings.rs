@@ -1,6 +1,7 @@
 //! Persistent user preferences stored in `$XDG_CONFIG_HOME/vking/settings.conf`
 //! (default `~/.config/vking/settings.conf`).
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use crate::capabilities::DEFAULT_STORAGE_DIR;
@@ -52,6 +53,63 @@ pub fn settings_file_path() -> PathBuf {
 
 pub fn repo_path_marker_file() -> PathBuf {
     config_dir().join("repo-path")
+}
+
+/// Per-VM clipboard sharing allow-list stored outside VM XML (`~/.config/vking/clipboard.conf`)
+/// so imported VM definitions can never enable clipboard sharing on their own.
+pub fn clipboard_prefs_file_path() -> PathBuf {
+    config_dir().join("clipboard.conf")
+}
+
+pub fn load_clipboard_enabled_uuids() -> BTreeSet<String> {
+    let Ok(raw) = std::fs::read_to_string(clipboard_prefs_file_path()) else {
+        return BTreeSet::new();
+    };
+    parse_clipboard_uuids(&raw)
+}
+
+pub fn save_clipboard_enabled_uuids(uuids: &BTreeSet<String>) -> CoreResult<()> {
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = config_dir();
+    std::fs::create_dir_all(&dir)?;
+    let path = clipboard_prefs_file_path();
+    let tmp = dir.join(format!("clipboard.conf.tmp.{}", std::process::id()));
+
+    let content = serialize_clipboard_uuids(uuids);
+    let mut file = std::fs::File::create(&tmp)?;
+    file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    file.write_all(content.as_bytes())?;
+    file.sync_all()?;
+    drop(file);
+
+    std::fs::rename(&tmp, &path)
+        .map_err(|e| CoreError::Other(format!("failed to save {}: {e}", path.display())))?;
+    Ok(())
+}
+
+pub fn parse_clipboard_uuids(raw: &str) -> BTreeSet<String> {
+    raw.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .map(str::to_string)
+        .collect()
+}
+
+pub fn serialize_clipboard_uuids(uuids: &BTreeSet<String>) -> String {
+    let mut out = String::from(
+        "# VKing per-VM clipboard sharing allow-list (one VM UUID per line)\n\
+         # Stored outside VM XML so imported VMs cannot opt themselves in.\n",
+    );
+    for uuid in uuids {
+        let clean = sanitize_line(uuid);
+        if !clean.is_empty() {
+            out.push_str(&clean);
+            out.push('\n');
+        }
+    }
+    out
 }
 
 pub fn default_install_dir() -> PathBuf {
@@ -251,5 +309,14 @@ mod tests {
             parsed.default_storage_dir,
             PathBuf::from(DEFAULT_STORAGE_DIR)
         );
+    }
+
+    #[test]
+    fn clipboard_uuid_allowlist_round_trip_ignores_comments() {
+        let mut set = BTreeSet::new();
+        set.insert("11111111-2222-3333-4444-555555555555".to_string());
+        set.insert("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee".to_string());
+        let text = serialize_clipboard_uuids(&set);
+        assert_eq!(parse_clipboard_uuids(&text), set);
     }
 }

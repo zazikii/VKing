@@ -242,20 +242,6 @@ pub fn parse_vm_config(uuid: &str, raw_xml: &str) -> CoreResult<VmConfig> {
         }
     }
 
-    let clipboard_sharing = root
-        .children()
-        .find(|n| n.has_tag_name("metadata"))
-        .and_then(|meta| {
-            meta.descendants()
-                .find(|n| n.is_element() && n.tag_name().name() == "clipboard-sharing")
-                .and_then(|n| n.text())
-        })
-        .map(|t| {
-            let t = t.trim();
-            t.eq_ignore_ascii_case("true") || t.eq_ignore_ascii_case("yes") || t == "1"
-        })
-        .unwrap_or(false);
-
     if boot_order.is_empty() {
         boot_order = vec!["hd".into(), "cdrom".into(), "network".into()];
     }
@@ -276,7 +262,6 @@ pub fn parse_vm_config(uuid: &str, raw_xml: &str) -> CoreResult<VmConfig> {
         graphics_gl,
         graphics_rendernode,
         video_accel3d,
-        clipboard_sharing,
         raw_xml: raw_xml.to_string(),
     })
 }
@@ -958,82 +943,6 @@ fn collect_venus_override_removals(
     }
 }
 
-/// Surgically persist the per-VM clipboard sharing preference inside `<metadata>`
-/// (`<vmui:clipboard-sharing>true|false</vmui:clipboard-sharing>`) without disturbing
-/// existing `virt-manager` / `libosinfo` metadata, comments, or other XML.
-pub fn patch_clipboard_sharing(xml: &str, enabled: bool) -> CoreResult<String> {
-    let doc =
-        roxmltree::Document::parse(xml).map_err(|e| CoreError::Xml(format!("invalid XML: {e}")))?;
-    let root = doc.root_element();
-    let val = if enabled { "true" } else { "false" };
-    let leaf = format!("<vmui:clipboard-sharing>{val}</vmui:clipboard-sharing>");
-
-    if let Some(metadata) = root.children().find(|n| n.has_tag_name("metadata")) {
-        // Case 1: existing <vmui:clipboard-sharing> element -> replace in place.
-        if let Some(existing) = metadata
-            .descendants()
-            .find(|n| n.is_element() && n.tag_name().name() == "clipboard-sharing")
-        {
-            return Ok(apply_splices(xml, vec![(existing.range(), leaf)]));
-        }
-
-        // Case 2: existing <vmui:meta ...> block -> insert child inside it.
-        if let Some(vmeta) = metadata
-            .children()
-            .find(|n| n.is_element() && n.tag_name().name() == "meta")
-        {
-            let slice = &xml[vmeta.range()];
-            if let Some(prefix) = slice.strip_suffix("/>") {
-                let replacement = format!("{prefix}>\n      {leaf}\n    </vmui:meta>");
-                return Ok(apply_splices(xml, vec![(vmeta.range(), replacement)]));
-            }
-            if let Some(close_rel) = slice.rfind("</") {
-                let pos = vmeta.range().start + close_rel;
-                return Ok(apply_splices(
-                    xml,
-                    vec![(pos..pos, format!("  {leaf}\n    "))],
-                ));
-            }
-        }
-
-        // Case 3: <metadata> exists (e.g. virt-manager libosinfo) without <vmui:meta>.
-        let slice = &xml[metadata.range()];
-        if let Some(prefix) = slice.strip_suffix("/>") {
-            let replacement = format!(
-                "{prefix}>\n    <vmui:meta xmlns:vmui='https://zaziki.dev/xmlns/vmui/1'>\n      \
-                 {leaf}\n    </vmui:meta>\n  </metadata>"
-            );
-            return Ok(apply_splices(xml, vec![(metadata.range(), replacement)]));
-        }
-        if let Some(close_rel) = slice.rfind("</metadata>") {
-            let pos = metadata.range().start + close_rel;
-            let snippet = format!(
-                "  <vmui:meta xmlns:vmui='https://zaziki.dev/xmlns/vmui/1'>\n      \
-                 {leaf}\n    </vmui:meta>\n  "
-            );
-            return Ok(apply_splices(xml, vec![(pos..pos, snippet)]));
-        }
-    }
-
-    // Case 4: no <metadata> block yet -> insert after <uuid> or <name>.
-    let anchor = root
-        .children()
-        .find(|n| n.has_tag_name("uuid"))
-        .or_else(|| root.children().find(|n| n.has_tag_name("name")));
-    let snippet = format!(
-        "\n  <metadata>\n    <vmui:meta xmlns:vmui='https://zaziki.dev/xmlns/vmui/1'>\n      \
-         {leaf}\n    </vmui:meta>\n  </metadata>"
-    );
-    if let Some(node) = anchor {
-        let pos = node.range().end;
-        Ok(apply_splices(xml, vec![(pos..pos, snippet)]))
-    } else if let Some(pos) = root.range().end.checked_sub("</domain>".len()) {
-        Ok(apply_splices(xml, vec![(pos..pos, format!("{snippet}\n"))]))
-    } else {
-        Ok(xml.to_string())
-    }
-}
-
 /// Remove a `<filesystem>` matching `target_tag`.
 pub fn remove_shared_folder(xml: &str, target_tag: &str) -> CoreResult<String> {
     let doc =
@@ -1292,51 +1201,6 @@ mod tests {
             std::path::Path::new("/home/alice/vm-share/dev"),
             home
         ));
-    }
-
-    #[test]
-    fn surgical_clipboard_sharing_metadata_preserves_virt_manager_xml() {
-        // Default is off when absent.
-        let initial_cfg = parse_vm_config("u", VIRT_MANAGER_XML).unwrap();
-        assert!(!initial_cfg.clipboard_sharing);
-
-        // Adds <vmui:meta> inside existing virt-manager <metadata> without disturbing <libosinfo>.
-        let enabled_xml = patch_clipboard_sharing(VIRT_MANAGER_XML, true).unwrap();
-        validate_xml_syntax(&enabled_xml).expect("valid XML after enabling clipboard");
-        assert!(
-            enabled_xml.contains("<libosinfo:os id=\"http://archlinux.org/archlinux/rolling\"/>")
-        );
-        assert!(
-            enabled_xml.contains("<!-- Custom user comment that MUST survive surgical edits -->")
-        );
-        assert!(
-            parse_vm_config("u", &enabled_xml)
-                .unwrap()
-                .clipboard_sharing
-        );
-
-        // Toggling off updates in place.
-        let disabled_xml = patch_clipboard_sharing(&enabled_xml, false).unwrap();
-        validate_xml_syntax(&disabled_xml).expect("valid XML after disabling clipboard");
-        assert!(
-            !parse_vm_config("u", &disabled_xml)
-                .unwrap()
-                .clipboard_sharing
-        );
-        assert_eq!(disabled_xml.matches("clipboard-sharing").count(), 2); // open + close tag only
-
-        // Domain without <metadata> at all gets a fresh <metadata> block.
-        let bare = "<domain type='kvm'>\n  <name>bare</name>\n  <memory unit='MiB'>512</memory>\n  <vcpu>1</vcpu>\n  <os><type arch='x86_64'>hvm</type></os>\n  <devices/>\n</domain>\n";
-        let bare_on = patch_clipboard_sharing(bare, true).unwrap();
-        validate_xml_syntax(&bare_on).expect("valid bare XML with metadata");
-        assert!(parse_vm_config("u", &bare_on).unwrap().clipboard_sharing);
-
-        // Domain with existing <vmui:meta> (e.g. fallback notes) inserts cleanly inside it.
-        let with_notes = "<domain type='kvm'>\n  <name>noted</name>\n  <metadata>\n    <vmui:meta xmlns:vmui='https://zaziki.dev/xmlns/vmui/1'>\n      <vmui:fallback-note>test note</vmui:fallback-note>\n    </vmui:meta>\n  </metadata>\n  <memory unit='MiB'>512</memory>\n  <vcpu>1</vcpu>\n  <os><type arch='x86_64'>hvm</type></os>\n  <devices/>\n</domain>\n";
-        let noted_on = patch_clipboard_sharing(with_notes, true).unwrap();
-        validate_xml_syntax(&noted_on).expect("valid XML with existing vmui:meta");
-        assert!(noted_on.contains("<vmui:fallback-note>test note</vmui:fallback-note>"));
-        assert!(parse_vm_config("u", &noted_on).unwrap().clipboard_sharing);
     }
 
     #[test]

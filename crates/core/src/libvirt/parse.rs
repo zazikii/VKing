@@ -10,7 +10,6 @@ pub struct ParsedDomainMeta {
     pub disk_paths: Vec<PathBuf>,
     pub is_windows_hint: bool,
     pub has_3d_accel: bool,
-    pub clipboard_sharing: bool,
     pub fallback_notes: Vec<String>,
 }
 
@@ -33,24 +32,13 @@ pub fn parse_domain_meta(xml: &str) -> ParsedDomainMeta {
             meta.is_windows_hint = true;
         }
         for node in metadata.descendants() {
-            match node.tag_name().name() {
-                "fallback-note" => {
-                    if let Some(text) = node.text() {
-                        let trimmed = text.trim();
-                        if !trimmed.is_empty() {
-                            meta.fallback_notes.push(trimmed.to_string());
-                        }
-                    }
+            if node.tag_name().name() == "fallback-note"
+                && let Some(text) = node.text()
+            {
+                let trimmed = text.trim();
+                if !trimmed.is_empty() {
+                    meta.fallback_notes.push(trimmed.to_string());
                 }
-                "clipboard-sharing" => {
-                    if let Some(text) = node.text() {
-                        let t = text.trim();
-                        meta.clipboard_sharing = t.eq_ignore_ascii_case("true")
-                            || t.eq_ignore_ascii_case("yes")
-                            || t == "1";
-                    }
-                }
-                _ => {}
             }
         }
     }
