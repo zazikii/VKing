@@ -718,11 +718,27 @@ pub fn patch_graphics_3d_gl(
     if let Some(video) = video_node
         && let Some(model) = video.children().find(|n| n.has_tag_name("model"))
     {
-        let mut attrs: Vec<(String, String)> = model
-            .attributes()
-            .filter(|a| a.name() != "blob")
-            .map(|a| (a.name().to_string(), a.value().to_string()))
-            .collect();
+        let mut attrs: Vec<(String, String)> = Vec::new();
+        for a in model.attributes() {
+            match a.name() {
+                "blob" => continue,
+                // Libvirt 12+ auto-populates `device='virtio-vga-gl'` / `'virtio-gpu-gl'` when
+                // 3D is active and rejects those frontends if 3D is later disabled (and vice versa).
+                "device" => match (enable_gl_3d, a.value()) {
+                    (false, "virtio-vga-gl") | (true, "virtio-vga") => continue,
+                    (false, "virtio-gpu-gl") => {
+                        attrs.push(("device".into(), "virtio-gpu".into()));
+                    }
+                    (true, "virtio-gpu") => {
+                        attrs.push(("device".into(), "virtio-gpu-gl".into()));
+                    }
+                    _ => attrs.push(("device".into(), a.value().to_string())),
+                },
+                // Drop QXL-only attributes if switching `<model type='...'>` to `virtio`.
+                "ram" | "vgamem" | "vram64" if enable_gl_3d => continue,
+                _ => attrs.push((a.name().to_string(), a.value().to_string())),
+            }
+        }
 
         if enable_gl_3d {
             if let Some(t) = attrs.iter_mut().find(|(k, _)| k == "type") {
@@ -974,7 +990,7 @@ mod tests {
       <gl enable='yes' rendernode='/dev/dri/renderD128'/>
     </graphics>
     <video>
-      <model type='virtio' heads='1' primary='yes' blob='on'>
+      <model type='virtio' device='virtio-vga-gl' heads='1' primary='yes' blob='on'>
         <acceleration accel3d='yes'/>
       </model>
       <address type='pci' domain='0x0000' bus='0x00' slot='0x01' function='0x0'/>
@@ -990,6 +1006,7 @@ mod tests {
         ));
         assert!(!off.contains("<gl "));
         assert!(!off.contains("blob='on'"));
+        assert!(!off.contains("virtio-vga-gl"));
         assert!(!off.contains("accel3d='yes'"));
         let cfg_off = parse_vm_config("u", &off).unwrap();
         assert!(cfg_off.has_dbus_graphics);
