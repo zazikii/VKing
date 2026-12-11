@@ -4,7 +4,8 @@
 
 ## Verification Checklist
 
-- [ ] `bash -n setup.sh update.sh scripts/bench.sh` passes
+- [ ] `bash -n setup.sh update.sh scripts/bench.sh scripts/bump-version.sh` passes
+- [ ] Workspace version bumped in `Cargo.toml` via `./scripts/bump-version.sh <X.Y.Z>` (if user-facing)
 - [ ] `cargo fmt --all -- --check` passes
 - [ ] `cargo clippy --workspace --all-targets -- -D warnings` passes
 - [ ] `cargo test --workspace` passes (`test:///default`, no host KVM mutation)

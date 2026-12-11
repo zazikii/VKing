@@ -19,10 +19,12 @@ use vmui_core::capabilities::{
     DEFAULT_STORAGE_DIR, GrantedAcl, check_qemu_acl_eligibility, detect_render_nodes,
     extract_permission_denied_path, grant_qemu_file_read_acl, revoke_qemu_acl,
 };
+use vmui_core::settings::{AppSettings, detect_repo_dir, load_settings};
+use vmui_core::updater::check_for_updates;
 use vmui_core::xml_patch::{parse_vm_config, patch_clipboard_sharing, patch_graphics_3d_gl};
 use vmui_core::{
-    APP_NAME, Backend, BackendEvent, LibvirtBackend, VmState, VmStats, VmSummary, format_mib,
-    format_rate,
+    APP_NAME, APP_VERSION, Backend, BackendEvent, LibvirtBackend, VmState, VmStats, VmSummary,
+    format_mib, format_rate,
 };
 
 use crate::dialogs::{confirm_action, confirm_delete_vm, show_shortcuts_dialog};
@@ -119,6 +121,8 @@ pub fn build_main_window(
     window.add_css_class("zaziki-root");
     bind_reduced_motion(&window);
 
+    let settings_state: Rc<RefCell<AppSettings>> = Rc::new(RefCell::new(load_settings()));
+
     let state = Rc::new(RefCell::new(AppState {
         backend: None,
         vms: Vec::new(),
@@ -156,6 +160,12 @@ pub fn build_main_window(
     brand.add_css_class("heading-xl");
     topbar.append(&brand);
 
+    let version_pill = Label::new(Some(&format!("v{APP_VERSION}")));
+    version_pill.add_css_class("version-pill");
+    version_pill.set_valign(Align::Center);
+    version_pill.set_tooltip_text(Some(&format!("{APP_NAME} v{APP_VERSION}")));
+    topbar.append(&version_pill);
+
     let conn_pill = Label::new(Some(&format!("Connecting to {uri}...")));
     conn_pill.add_css_class("mono-sm");
     conn_pill.set_hexpand(true);
@@ -175,6 +185,10 @@ pub fn build_main_window(
         "Verify KVM, libvirt, permissions, network, firewall, UEFI & btrfs",
     ));
     topbar.append(&setup_btn);
+
+    let settings_btn = Button::with_label("Settings");
+    settings_btn.set_tooltip_text(Some(&format!("{APP_NAME} Settings & Updates (Ctrl+,)")));
+    topbar.append(&settings_btn);
 
     let shortcuts_btn = Button::with_label("?");
     shortcuts_btn.add_css_class("flat-btn");
@@ -530,6 +544,7 @@ pub fn build_main_window(
         let toggle_fs = Rc::clone(&toggle_fullscreen);
         let win_weak_detail = window.downgrade();
         let err_detail = Rc::clone(&show_error);
+        let settings_detail = Rc::clone(&settings_state);
         Rc::new(move || {
             let (vm_opt, backend_opt, stats_snap, need_connect_uuid, need_disconnect) = {
                 let st_ref = st.borrow();
@@ -747,6 +762,7 @@ pub fn build_main_window(
                 let toggle_fs_cb = Rc::clone(&toggle_fs);
                 let backend_clip = Arc::clone(&backend);
                 let initial_clip = vm.clipboard_sharing;
+                let default_auto_resize = settings_detail.borrow().default_auto_resize;
                 let err_clip = Rc::clone(&err_detail);
                 glib::spawn_future_local(async move {
                     let Ok(result) = rx.recv().await else { return };
@@ -768,6 +784,7 @@ pub fn build_main_window(
                             let disp = vmui_display::VmDisplayWidget::connect(
                                 stream,
                                 initial_clip,
+                                default_auto_resize,
                                 move || toggle(),
                                 move |enabled| {
                                     if let Some(v) = st_clip
@@ -1307,6 +1324,7 @@ pub fn build_main_window(
     let open_wizard: Rc<dyn Fn()> = {
         let win_weak = window.downgrade();
         let st = Rc::clone(&state);
+        let settings_wiz = Rc::clone(&settings_state);
         let err_cb = Rc::clone(&show_error);
         let rec_cb = Rc::clone(&show_banner_recovery);
         let sw = Rc::clone(&switch_tab);
@@ -1318,6 +1336,7 @@ pub fn build_main_window(
                 err_cb("Not connected to libvirt yet.".into());
                 return;
             };
+            let defaults = settings_wiz.borrow().clone();
             let st_sel = Rc::clone(&st);
             let sw_sel = Rc::clone(&sw);
             let err_sel = Rc::clone(&err_cb);
@@ -1325,6 +1344,7 @@ pub fn build_main_window(
             crate::create_wizard::open_create_vm_wizard(
                 &win,
                 backend,
+                &defaults,
                 move |new_uuid, start_error| {
                     st_sel.borrow_mut().selected_uuid = Some(new_uuid.clone());
                     if let Some(err) = start_error {
@@ -1348,14 +1368,62 @@ pub fn build_main_window(
         })
     };
 
-    // Header shortcuts & wizard buttons
-    {
+    // Reusable Setup Check & Settings modal helpers
+    let open_setup: Rc<dyn Fn()> = {
         let win_weak = window.downgrade();
-        shortcuts_btn.connect_clicked(move |_| {
+        let st = Rc::clone(&state);
+        Rc::new(move || {
+            if let Some(win) = win_weak.upgrade() {
+                let (b, err) = {
+                    let s = st.borrow();
+                    (s.backend.clone(), s.connection_error.clone())
+                };
+                crate::setup_dialog::open_setup_check_dialog(&win, b, err);
+            }
+        })
+    };
+
+    let open_shortcuts: Rc<dyn Fn()> = {
+        let win_weak = window.downgrade();
+        Rc::new(move || {
             if let Some(win) = win_weak.upgrade() {
                 show_shortcuts_dialog(&win);
             }
-        });
+        })
+    };
+
+    let open_settings: Rc<dyn Fn()> = {
+        let win_weak = window.downgrade();
+        let settings_dlg = Rc::clone(&settings_state);
+        let uri_dlg = uri.clone();
+        let setup_cb = Rc::clone(&open_setup);
+        let keys_cb = Rc::clone(&open_shortcuts);
+        let settings_btn_w = settings_btn.downgrade();
+        Rc::new(move || {
+            let Some(win) = win_weak.upgrade() else {
+                return;
+            };
+            let btn_clear = settings_btn_w.clone();
+            crate::settings_dialog::open_settings_dialog(
+                &win,
+                Rc::clone(&settings_dlg),
+                uri_dlg.clone(),
+                Rc::clone(&setup_cb),
+                Rc::clone(&keys_cb),
+                Rc::new(move || {
+                    if let Some(b) = btn_clear.upgrade() {
+                        b.set_label("Settings");
+                        b.remove_css_class("update-badge-btn");
+                    }
+                }),
+            );
+        })
+    };
+
+    // Header shortcuts & wizard buttons
+    {
+        let cb = Rc::clone(&open_shortcuts);
+        shortcuts_btn.connect_clicked(move |_| cb());
     }
     {
         let open = Rc::clone(&open_wizard);
@@ -1366,17 +1434,12 @@ pub fn build_main_window(
         empty_cta.connect_clicked(move |_| open());
     }
     {
-        let win_weak = window.downgrade();
-        let st = Rc::clone(&state);
-        setup_btn.connect_clicked(move |_| {
-            if let Some(win) = win_weak.upgrade() {
-                let (b, err) = {
-                    let s = st.borrow();
-                    (s.backend.clone(), s.connection_error.clone())
-                };
-                crate::setup_dialog::open_setup_check_dialog(&win, b, err);
-            }
-        });
+        let cb = Rc::clone(&open_setup);
+        setup_btn.connect_clicked(move |_| cb());
+    }
+    {
+        let cb = Rc::clone(&open_settings);
+        settings_btn.connect_clicked(move |_| cb());
     }
 
     // Tear down active display and libvirt worker cleanly when window closes.
@@ -1403,9 +1466,14 @@ pub fn build_main_window(
         let sw = Rc::clone(&switch_tab);
         let toggle_fs = Rc::clone(&toggle_fullscreen);
         let open_wiz = Rc::clone(&open_wizard);
+        let open_set = Rc::clone(&open_settings);
         key_ctrl.connect_key_pressed(move |_, key, _, mods| {
             let ctrl = mods.contains(gdk::ModifierType::CONTROL_MASK);
             let alt = mods.contains(gdk::ModifierType::ALT_MASK);
+            if ctrl && key == gdk::Key::comma {
+                open_set();
+                return glib::Propagation::Stop;
+            }
             if ctrl && (key == gdk::Key::b || key == gdk::Key::B) {
                 if let Some(s) = side_weak.upgrade() {
                     s.set_visible(!s.is_visible());
@@ -1448,6 +1516,33 @@ pub fn build_main_window(
         });
     }
     window.add_controller(key_ctrl);
+
+    // Optional non-blocking background update check on startup (opt-in, off by default).
+    if !bench_startup && settings_state.borrow().check_updates_on_startup {
+        let repo_bg = detect_repo_dir(&settings_state.borrow());
+        let (utx, urx) = async_channel::bounded(1);
+        std::thread::spawn(move || {
+            let _ = utx.send_blocking(check_for_updates(repo_bg.as_deref()));
+        });
+        let settings_btn_w = settings_btn.downgrade();
+        glib::spawn_future_local(async move {
+            if let Ok(Ok(st)) = urx.recv().await
+                && st.update_available
+                && let Some(b) = settings_btn_w.upgrade()
+            {
+                b.set_label("Settings · Update");
+                b.add_css_class("update-badge-btn");
+                let latest = st
+                    .latest_version
+                    .as_deref()
+                    .map(|v| format!("v{v}"))
+                    .unwrap_or_else(|| "new commits".into());
+                b.set_tooltip_text(Some(&format!(
+                    "{APP_NAME} update available ({latest}) — open Settings to install (Ctrl+,)"
+                )));
+            }
+        });
+    }
 
     // Connect libvirt off the UI thread
     let (conn_tx, conn_rx) = async_channel::bounded(1);

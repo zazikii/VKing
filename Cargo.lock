@@ -1841,7 +1841,7 @@ dependencies = [
 
 [[package]]
 name = "vmui-app"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-channel",
  "gtk4",
@@ -1854,7 +1854,7 @@ dependencies = [
 
 [[package]]
 name = "vmui-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-channel",
  "libc",
@@ -1867,7 +1867,7 @@ dependencies = [
 
 [[package]]
 name = "vmui-display"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-channel",
  "async-trait",

@@ -243,6 +243,7 @@ pub fn show_shortcuts_dialog(parent: &impl IsA<Window>) {
         ("Ctrl + N", "Create new VM"),
         ("Ctrl + B", "Toggle VM list sidebar"),
         ("Ctrl + F", "Focus VM search filter"),
+        ("Ctrl + ,", "Open Settings & Updates"),
         ("Up / Down", "Navigate VM list"),
         ("Alt + 1 / 2 / 3", "Switch Screen / Edit / Snapshots tab"),
         ("F11", "Toggle fullscreen VM screen"),

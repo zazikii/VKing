@@ -110,10 +110,10 @@ cd VKing
 
 `setup.sh` never runs as root (using `sudo` only where required). It installs native dependencies and Rust ≥ 1.92, enables libvirt (`systemd`, `OpenRC`, or `runit`), adds your user to `libvirt` and `kvm`, enables IPv4 forwarding, configures the `default` NAT network and `default` storage pool, opens `virbr0` in **UFW** or **firewalld** if active, checks btrfs CoW on `/var/lib/libvirt/images` (asking before touching anything), and installs `~/.local/bin/vking` plus icon and desktop launcher.
 
-To update later:
+To update later, open **Settings → Updates** inside VKing (`Ctrl + ,`) for one-click update & restart, or run from a terminal:
 
 ```bash
-./update.sh           # fast git pull + release rebuild + reinstall
+./update.sh           # fast git pull + release rebuild + atomic reinstall
 ./update.sh --system  # also re-run host, firewall and libvirt setup checks
 ./update.sh --check   # run fmt, clippy (-D warnings) and tests before install
 ```
@@ -217,6 +217,7 @@ Every default is checked against installed QEMU, libvirt and host GPU driver sup
 | `Ctrl + N` | Create new VM |
 | `Ctrl + B` | Toggle VM list sidebar |
 | `Ctrl + F` | Focus VM search filter |
+| `Ctrl + ,` | Open Settings & Updates |
 | `Up` / `Down` | Navigate VM list |
 | `Alt + 1` / `2` / `3` | Switch Screen / Edit / Snapshots tab |
 | `F11` | Toggle chrome-free fullscreen VM screen |
@@ -227,7 +228,8 @@ Every default is checked against installed QEMU, libvirt and host GPU driver sup
 CLI flags and environment variables:
 
 ```bash
-vking --uri qemu:///system        # connect to a specific libvirt URI (default: qemu:///system)
+vking --uri qemu:///system        # connect to a local libvirt URI (default: qemu:///system)
+vking --version                   # print installed VKing version
 vking --bench-startup             # measure cold start to usable VM list and RSS, then exit
 RUST_LOG=info vking               # control tracing verbosity (error, warn, info, debug, trace)
 ```
@@ -277,7 +279,7 @@ See [SECURITY.md](SECURITY.md) for vulnerability reporting and security policy d
 ## Development
 
 ```bash
-bash -n setup.sh update.sh scripts/bench.sh
+bash -n setup.sh update.sh scripts/bench.sh scripts/bump-version.sh
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace

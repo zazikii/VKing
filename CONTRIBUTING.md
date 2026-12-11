@@ -35,14 +35,15 @@ sudo dnf install -y gcc pkgconf-pkg-config gtk4-devel libvirt-devel usbredir-dev
 3. **Surgical XML edits only:** Never regenerate an existing domain's XML from scratch — splice only affected byte ranges so `virt-manager` metadata, comments, PCI addresses, and `<qemu:override>` blocks survive untouched.
 4. **Never fall back silently from DMABUF:** Always log and surface DMABUF import errors or GPU driver limitations visibly in the UI.
 5. **Respect safety boundaries:** Never run as root; confirm Force Off, Delete VM, Snapshot Restore, and Snapshot Delete; keep disks on delete unless explicitly opted in.
-6. **Licensing:** VKing is MIT-licensed. Do not copy GPL-licensed code into this repository.
+6. **Always bump the version on user-facing changes:** `[workspace.package].version` in `Cargo.toml` is the single source of truth (exposed as `vmui_core::APP_VERSION` in the UI, Settings, and `--version`). Bump it via `./scripts/bump-version.sh <X.Y.Z>` whenever shipping new features or fixes.
+7. **Licensing:** VKing is MIT-licensed. Do not copy GPL-licensed code into this repository.
 
 ## Before Opening a Pull Request
 
 Run all checks locally and ensure they pass with zero warnings:
 
 ```bash
-bash -n setup.sh update.sh scripts/bench.sh
+bash -n setup.sh update.sh scripts/bench.sh scripts/bump-version.sh
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace

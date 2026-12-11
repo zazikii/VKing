@@ -40,6 +40,7 @@ impl VmDisplayWidget {
     pub fn connect(
         stream: GraphicsStream,
         clipboard_sharing: bool,
+        default_auto_resize: bool,
         on_toggle_fullscreen: impl Fn() + 'static,
         on_toggle_clipboard: impl Fn(bool) + 'static,
     ) -> Self {
@@ -51,7 +52,7 @@ impl VmDisplayWidget {
         let paintable = VmPaintable::new(display.clone());
         let audio_ctrl = AudioControl::new();
         let captured = Rc::new(Cell::new(false));
-        let auto_resize = Rc::new(Cell::new(true));
+        let auto_resize = Rc::new(Cell::new(default_auto_resize));
         let clipboard_enabled = Arc::new(AtomicBool::new(clipboard_sharing));
         let alive = Rc::new(Cell::new(true));
 
@@ -82,7 +83,7 @@ impl VmDisplayWidget {
         hud.append(&capture_lbl);
 
         let resize_toggle = ToggleButton::with_label("Auto-resize");
-        resize_toggle.set_active(true);
+        resize_toggle.set_active(default_auto_resize);
         resize_toggle.set_tooltip_text(Some("Resize guest display to fit window"));
         {
             let ar = Rc::clone(&auto_resize);

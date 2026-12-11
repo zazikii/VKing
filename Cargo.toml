@@ -8,7 +8,8 @@ exclude = ["step0-probe"]
 resolver = "3"
 
 [workspace.package]
-version = "0.1.0"
+# Always bump this version on user-facing changes (exposed as vmui_core::APP_VERSION).
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.92"
 license = "MIT"

@@ -4,6 +4,7 @@ mod create_wizard;
 mod dialogs;
 mod edit_vm;
 mod logo;
+mod settings_dialog;
 mod setup_dialog;
 mod snapshots;
 mod theme;
@@ -14,7 +15,7 @@ use std::time::Instant;
 
 use gtk4::Application;
 use gtk4::prelude::*;
-use vmui_core::{APP_ID, APP_NAME, DEFAULT_LIBVIRT_URI, validate_local_uri};
+use vmui_core::{APP_ID, APP_NAME, APP_VERSION, DEFAULT_LIBVIRT_URI, validate_local_uri};
 
 struct CliOptions {
     uri: String,
@@ -35,13 +36,18 @@ fn parse_cli() -> CliOptions {
             "--bench-startup" => {
                 bench_startup = true;
             }
+            "-V" | "--version" => {
+                println!("{APP_NAME} {APP_VERSION}");
+                std::process::exit(0);
+            }
             "-h" | "--help" => {
                 println!(
-                    "{APP_NAME} — fast native KVM/QEMU virtual machine manager\n\n\
+                    "{APP_NAME} {APP_VERSION} — fast native KVM/QEMU virtual machine manager\n\n\
                      USAGE:\n  {APP_NAME} [OPTIONS]\n\n\
                      OPTIONS:\n  \
                        --uri <URI>        Local libvirt URI: qemu:///system, qemu:///session, or test:///default (default: {DEFAULT_LIBVIRT_URI})\n  \
                        --bench-startup    Measure startup-to-usable-VM-list time and RSS, then exit\n  \
+                       -V, --version      Print version and exit\n  \
                        -h, --help         Show help"
                 );
                 std::process::exit(0);

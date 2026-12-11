@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Fast updater for VKing: pulls latest commits, rebuilds release binary,
-# and reinstalls ~/.local/bin/vking + desktop icon/entry.
+# and atomically reinstalls ~/.local/bin/vking + desktop icon/entry.
 
 set -euo pipefail
 
@@ -9,9 +9,15 @@ readonly BIN_NAME="vking"
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 INSTALL_DIR="${HOME}/.local/bin"
+CONFIG_DIR="${XDG_CONFIG_HOME:-${HOME}/.config}/vking"
 RUN_SYSTEM=0
 RUN_CHECKS=0
 FORCE_REBUILD=0
+NO_COLOR_FLAG="${NO_COLOR:-0}"
+
+if [[ ! -t 1 ]]; then
+    NO_COLOR_FLAG=1
+fi
 
 usage() {
     cat <<EOF
@@ -24,6 +30,7 @@ OPTIONS:
   --system          Also re-run system setup (packages, libvirt, firewall, btrfs) via setup.sh
   --check           Run cargo fmt, clippy (-D warnings), and tests before installing
   --force           Rebuild and reinstall even if git is already up to date
+  --no-color        Disable ANSI color codes in output
   --prefix <DIR>    Install binary into DIR (default: ~/.local/bin)
   -h, --help        Show this help
 EOF
@@ -43,6 +50,10 @@ while [[ $# -gt 0 ]]; do
             FORCE_REBUILD=1
             shift
             ;;
+        --no-color)
+            NO_COLOR_FLAG=1
+            shift
+            ;;
         --prefix)
             [[ $# -ge 2 ]] || { echo "error: --prefix requires a directory" >&2; exit 2; }
             INSTALL_DIR="$2"
@@ -59,25 +70,53 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
-log()  { printf '\033[1;34m[%s]\033[0m %s\n' "${APP_NAME}" "$*"; }
-warn() { printf '\033[1;33m[%s WARN]\033[0m %s\n' "${APP_NAME}" "$*" >&2; }
-err()  { printf '\033[1;31m[%s ERROR]\033[0m %s\n' "${APP_NAME}" "$*" >&2; }
+if [[ "${NO_COLOR_FLAG}" == "1" || "${NO_COLOR_FLAG}" == "true" ]]; then
+    log()  { printf '[%s] %s\n' "${APP_NAME}" "$*"; }
+    warn() { printf '[%s WARN] %s\n' "${APP_NAME}" "$*" >&2; }
+    err()  { printf '[%s ERROR] %s\n' "${APP_NAME}" "$*" >&2; }
+else
+    log()  { printf '\033[1;34m[%s]\033[0m %s\n' "${APP_NAME}" "$*"; }
+    warn() { printf '\033[1;33m[%s WARN]\033[0m %s\n' "${APP_NAME}" "$*" >&2; }
+    err()  { printf '\033[1;31m[%s ERROR]\033[0m %s\n' "${APP_NAME}" "$*" >&2; }
+fi
+
+read_cargo_version() {
+    awk '
+        /^\[workspace\.package\]/ { in_pkg=1; next }
+        /^\[/ { in_pkg=0 }
+        in_pkg && /^version[[:space:]]*=/ {
+            gsub(/.*=[[:space:]]*"/, "")
+            gsub(/".*/, "")
+            print
+            exit
+        }
+    ' "${SCRIPT_DIR}/Cargo.toml" 2>/dev/null || echo "unknown"
+}
 
 if [[ "${EUID}" -eq 0 ]]; then
     err "Do not run this script as root. Run it as your regular user."
     exit 1
 fi
 
+# Ensure rustup/cargo is on PATH even when launched from a desktop/GUI session.
+export PATH="${HOME}/.cargo/bin:${PATH}"
+
 cd "${SCRIPT_DIR}"
+
+# Remember repo path for VKing's in-app Settings updater.
+mkdir -p "${CONFIG_DIR}"
+printf '%s\n' "${SCRIPT_DIR}" > "${CONFIG_DIR}/repo-path"
 
 OLD_REV="$(git rev-parse --short HEAD 2>/dev/null || echo unknown)"
 OLD_FULL="$(git rev-parse HEAD 2>/dev/null || true)"
+OLD_VER="$(read_cargo_version)"
 
-log "Pulling latest ${APP_NAME} changes..."
+log "Pulling latest ${APP_NAME} changes (currently v${OLD_VER}, ${OLD_REV})..."
 git pull --ff-only
 
 NEW_REV="$(git rev-parse --short HEAD 2>/dev/null || echo unknown)"
 NEW_FULL="$(git rev-parse HEAD 2>/dev/null || true)"
+NEW_VER="$(read_cargo_version)"
 
 if [[ "${RUN_SYSTEM}" -eq 1 ]]; then
     log "Running full system setup + release install via setup.sh..."
@@ -91,13 +130,19 @@ if [[ -n "${OLD_FULL}" && -n "${NEW_FULL}" && "${OLD_FULL}" != "${NEW_FULL}" ]];
     fi
 fi
 
-if [[ "${OLD_FULL}" == "${NEW_FULL}" && "${FORCE_REBUILD}" -eq 0 && -x "${INSTALL_DIR}/${BIN_NAME}" ]]; then
-    log "Already up to date at ${NEW_REV}. Pass --force to rebuild anyway."
+# Check whether installed binary already matches this version when git didn't advance.
+INSTALLED_VER=""
+if [[ -x "${INSTALL_DIR}/${BIN_NAME}" ]]; then
+    INSTALLED_VER="$("${INSTALL_DIR}/${BIN_NAME}" --version 2>/dev/null | awk '{print $2}' || true)"
+fi
+
+if [[ "${OLD_FULL}" == "${NEW_FULL}" && "${FORCE_REBUILD}" -eq 0 && -x "${INSTALL_DIR}/${BIN_NAME}" && "${INSTALLED_VER}" == "${NEW_VER}" ]]; then
+    log "Already up to date at v${NEW_VER} (${NEW_REV}). Pass --force to rebuild anyway."
     exit 0
 fi
 
 if [[ "${OLD_REV}" != "${NEW_REV}" ]]; then
-    log "Updated ${OLD_REV} -> ${NEW_REV}:"
+    log "Updated v${OLD_VER} (${OLD_REV}) -> v${NEW_VER} (${NEW_REV}):"
     git --no-pager log --oneline "${OLD_FULL}..${NEW_FULL}" || true
 fi
 
@@ -108,11 +153,15 @@ if [[ "${RUN_CHECKS}" -eq 1 ]]; then
     cargo test --workspace
 fi
 
-log "Building ${APP_NAME} (release)..."
+log "Building ${APP_NAME} v${NEW_VER} (release)..."
 cargo build --release --bin "${BIN_NAME}"
 
+# Atomic binary swap (prevents ETXTBSY when updating while VKing is open).
 mkdir -p "${INSTALL_DIR}"
-install -Dm755 "${SCRIPT_DIR}/target/release/${BIN_NAME}" "${INSTALL_DIR}/${BIN_NAME}"
+TMP_BIN="${INSTALL_DIR}/.${BIN_NAME}.tmp.$$"
+cp "${SCRIPT_DIR}/target/release/${BIN_NAME}" "${TMP_BIN}"
+chmod 755 "${TMP_BIN}"
+mv -f "${TMP_BIN}" "${INSTALL_DIR}/${BIN_NAME}"
 
 # Refresh icon and desktop entry if present.
 ICON_SRC="${SCRIPT_DIR}/crates/app/assets/vking-logo.png"
@@ -134,12 +183,12 @@ Categories=System;Emulator;
 StartupNotify=true
 EOF
 
-log "Installed ${APP_NAME} (${NEW_REV}) -> ${INSTALL_DIR}/${BIN_NAME}"
+log "Installed ${APP_NAME} v${NEW_VER} (${NEW_REV}) -> ${INSTALL_DIR}/${BIN_NAME}"
 
 if [[ "${SETUP_CHANGED}" -eq 1 ]]; then
     warn "setup.sh changed in this update. Run './update.sh --system' if you want to apply new host/firewall/libvirt setup steps."
 fi
 
 if pgrep -x "${BIN_NAME}" >/dev/null 2>&1; then
-    warn "${BIN_NAME} is currently running — close and reopen it to use the updated version."
+    warn "${BIN_NAME} is currently running — restart it to use v${NEW_VER}."
 fi

@@ -13,6 +13,7 @@ use gtk4::{
     glib,
 };
 use vmui_core::capabilities::probe_host_capabilities;
+use vmui_core::settings::AppSettings;
 use vmui_core::vm_builder::build_new_vm_xml;
 use vmui_core::{APP_NAME, Backend, CreateVmSpec, GuestOs, HostCapabilities};
 
@@ -21,6 +22,7 @@ use crate::theme::bind_reduced_motion;
 pub fn open_create_vm_wizard(
     parent: &impl IsA<Window>,
     backend: Arc<dyn Backend>,
+    defaults: &AppSettings,
     on_created: impl Fn(String, Option<String>) + 'static,
 ) {
     let dialog = Window::builder()
@@ -158,9 +160,22 @@ pub fn open_create_vm_wizard(
     step2.append(&name_entry);
 
     let res_grid = GtkBox::new(Orientation::Horizontal, 16);
-    let (vcpu_box, vcpu_spin) = labeled_spin("vCPUs", 1.0, 64.0, 1.0, 4.0);
-    let (ram_box, ram_spin) = labeled_spin("RAM (MiB)", 1024.0, 262_144.0, 1024.0, 4096.0);
+    let (vcpu_box, vcpu_spin) = labeled_spin(
+        "vCPUs",
+        1.0,
+        64.0,
+        1.0,
+        f64::from(defaults.default_vcpus.clamp(1, 64)),
+    );
+    let (ram_box, ram_spin) = labeled_spin(
+        "RAM (MiB)",
+        1024.0,
+        262_144.0,
+        1024.0,
+        defaults.default_memory_mib.clamp(1024, 262_144) as f64,
+    );
     let (disk_box, disk_spin) = labeled_spin("Disk (GiB)", 10.0, 4096.0, 5.0, 40.0);
+    let default_storage_dir = defaults.default_storage_dir.clone();
     res_grid.append(&vcpu_box);
     res_grid.append(&ram_box);
     res_grid.append(&disk_box);
@@ -537,11 +552,15 @@ pub fn open_create_vm_wizard(
                 .get(gpu_dd.selected() as usize)
                 .cloned()
                 .flatten();
-            let storage_dir = caps_st
-                .borrow()
-                .as_ref()
-                .map(|c| c.storage_dir.clone())
-                .unwrap_or_else(|| PathBuf::from(vmui_core::capabilities::DEFAULT_STORAGE_DIR));
+            let storage_dir = if !default_storage_dir.as_os_str().is_empty() {
+                default_storage_dir.clone()
+            } else {
+                caps_st
+                    .borrow()
+                    .as_ref()
+                    .map(|c| c.storage_dir.clone())
+                    .unwrap_or_else(|| PathBuf::from(vmui_core::capabilities::DEFAULT_STORAGE_DIR))
+            };
             let enable_3d = os == GuestOs::Linux && accel3d_switch.is_active();
             CreateVmSpec {
                 name: name_entry.text().trim().to_string(),

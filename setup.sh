@@ -530,6 +530,9 @@ build_and_install() {
 
         install -Dm755 "${src_bin}" "${INSTALL_DIR}/${BIN_NAME}"
         install_desktop_entry "${INSTALL_DIR}/${BIN_NAME}"
+        local cfg_dir="${XDG_CONFIG_HOME:-${HOME}/.config}/vking"
+        mkdir -p "${cfg_dir}"
+        printf '%s\n' "${SCRIPT_DIR}" > "${cfg_dir}/repo-path"
         INSTALLED_BIN="${INSTALL_DIR}/${BIN_NAME}"
         INSTALLED_MODE="app"
     elif [[ -f "${SCRIPT_DIR}/step0-probe/Cargo.toml" ]]; then

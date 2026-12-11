@@ -5,12 +5,20 @@ pub mod capabilities;
 pub mod error;
 pub mod libvirt;
 pub mod model;
+pub mod settings;
 pub mod setup_check;
+pub mod updater;
 pub mod vm_builder;
 pub mod xml_patch;
 
 /// Application name kept in a single constant so renaming touches one place.
 pub const APP_NAME: &str = "VKing";
+
+/// Application version kept in sync with `[workspace.package].version` in `Cargo.toml`.
+pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Public repository URL displayed in Settings and About.
+pub const APP_REPO_URL: &str = "https://github.com/zazikii/VKing";
 
 /// Reverse-DNS application identifier used by GTK/Wayland desktop integration.
 pub const APP_ID: &str = "dev.zaziki.vking";
@@ -25,3 +33,4 @@ pub use backend::{Backend, BackendEvent, DeleteOptions, GraphicsStream};
 pub use error::{CoreError, CoreResult};
 pub use libvirt::{ALLOWED_LOCAL_URIS, LibvirtBackend, validate_local_uri};
 pub use model::*;
+pub use settings::AppSettings;

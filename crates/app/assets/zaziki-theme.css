@@ -294,6 +294,22 @@ listbox.vm-list > row:selected {
     border-color: rgba(201, 93, 99, 0.34);
 }
 
+.version-pill {
+    font-family: "JetBrains Mono", monospace;
+    font-size: 11px;
+    font-weight: 600;
+    color: @text_secondary;
+    background-color: @bg_elevated;
+    border: 1px solid @border_subtle;
+    border-radius: 999px;
+    padding: 2px 8px;
+}
+
+.update-badge-btn {
+    color: @status_saved;
+    border-color: rgba(108, 142, 201, 0.45);
+}
+
 /* ----------------------------------------------------------------------------
  * Banners, metric chips, display HUD
  * ---------------------------------------------------------------------------- */
