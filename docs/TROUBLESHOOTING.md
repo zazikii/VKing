@@ -6,15 +6,20 @@ On distros with **UFW** enabled by default (such as CachyOS or Ubuntu) or **fire
 
 ### UFW (CachyOS / Arch / Ubuntu / Mint)
 
+Allow only DHCP (`67/udp`), DNS (`53/udp`, `53/tcp`), and NAT forwarding on `virbr0` (do **not** use a blanket `ufw allow in on virbr0`, which exposes all host ports to VMs):
+
 ```bash
-sudo ufw allow in on virbr0
-sudo ufw allow out on virbr0
-sudo ufw route allow in on virbr0
-sudo ufw route allow out on virbr0
-echo 'net.ipv4.ip_forward = 1' | sudo tee /etc/sysctl.d/99-vking-libvirt.conf
-sudo sed -i 's|^#\s*net/ipv4/ip_forward=1|net/ipv4/ip_forward=1|' /etc/ufw/sysctl.conf
+# If you previously ran a broad rule, remove it first:
+sudo ufw --force delete allow in on virbr0 2>/dev/null || true
+sudo ufw --force delete allow out on virbr0 2>/dev/null || true
+
+# Allow only VM DHCP, DNS, and NAT routing on virbr0:
+sudo ufw allow in on virbr0 to any port 67 proto udp comment "VKing libvirt DHCP"
+sudo ufw allow in on virbr0 to any port 53 proto udp comment "VKing libvirt DNS"
+sudo ufw allow in on virbr0 to any port 53 proto tcp comment "VKing libvirt DNS"
+sudo ufw route allow in on virbr0 comment "VKing libvirt NAT out"
+sudo ufw route allow out on virbr0 comment "VKing libvirt NAT in"
 sudo ufw reload
-sudo sysctl -w net.ipv4.ip_forward=1
 sudo systemctl restart libvirtd
 ```
 

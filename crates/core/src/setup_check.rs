@@ -265,32 +265,62 @@ fn check_firewall_virbr0() -> Option<SetupCheckItem> {
         .unwrap_or(false);
 
     if ufw_enabled {
-        let has_virbr0_rule = std::fs::read_to_string("/etc/ufw/user.rules")
-            .map(|rules| rules.contains("virbr0"))
-            .unwrap_or(false);
+        let user_rules = std::fs::read_to_string("/etc/ufw/user.rules").unwrap_or_default();
+        let has_broad_input_rule = user_rules.lines().any(|l| {
+            let t = l.trim();
+            t.starts_with("-A ufw-user-input")
+                && t.contains("-i virbr0")
+                && t.contains("-j ACCEPT")
+                && !t.contains("--dport")
+        });
+        if has_broad_input_rule {
+            return Some(SetupCheckItem {
+                id: "firewall",
+                title: "Firewall (UFW exposes all host ports on virbr0)",
+                severity: SetupSeverity::Warning,
+                detail: "A broad 'ufw allow in on virbr0' rule allows VMs to reach every port on \
+                         the host. Replace it with narrow DHCP (67/udp), DNS (53/udp,tcp), and \
+                         route rules."
+                    .into(),
+                fix_command: Some(
+                    "sudo ufw --force delete allow in on virbr0 && \
+                     sudo ufw --force delete allow out on virbr0; \
+                     sudo ufw allow in on virbr0 to any port 67 proto udp comment 'VKing libvirt DHCP' && \
+                     sudo ufw allow in on virbr0 to any port 53 proto udp comment 'VKing libvirt DNS' && \
+                     sudo ufw allow in on virbr0 to any port 53 proto tcp comment 'VKing libvirt DNS' && \
+                     sudo ufw route allow in on virbr0 comment 'VKing libvirt NAT out' && \
+                     sudo ufw route allow out on virbr0 comment 'VKing libvirt NAT in' && \
+                     sudo ufw reload && sudo systemctl restart libvirtd"
+                        .into(),
+                ),
+            });
+        }
+        let has_virbr0_rule = user_rules.contains("virbr0");
 
         if has_virbr0_rule && !ip_forward_disabled {
             return Some(SetupCheckItem {
                 id: "firewall",
                 title: "Firewall & NAT (UFW / virbr0)",
                 severity: SetupSeverity::Ok,
-                detail: "UFW rules for 'virbr0' and IPv4 forwarding are configured.".into(),
+                detail: "Narrow UFW rules for 'virbr0' and IPv4 forwarding are configured.".into(),
                 fix_command: None,
             });
         }
         return Some(SetupCheckItem {
             id: "firewall",
-            title: "Firewall & NAT (UFW may block VM DHCP/internet)",
+            title: "Firewall & NAT (UFW may block VM DHCP/DNS/internet)",
             severity: SetupSeverity::Warning,
-            detail: "UFW firewall is enabled. Allow traffic & routing on virbr0, enable IPv4 \
-                     forwarding, reload UFW, and restart libvirtd so VMs receive a DHCP IP and \
-                     internet access."
+            detail: "UFW firewall is enabled. Allow DHCP (67/udp), DNS (53/udp,tcp), and NAT \
+                     routing on virbr0, reload UFW, and restart libvirtd so VMs receive a DHCP IP \
+                     and internet access without exposing other host ports."
                 .into(),
             fix_command: Some(
-                "sudo ufw allow in on virbr0 && sudo ufw allow out on virbr0 && \
-                 sudo ufw route allow in on virbr0 && sudo ufw route allow out on virbr0 && \
-                 sudo sysctl -w net.ipv4.ip_forward=1 && sudo ufw reload && \
-                 sudo systemctl restart libvirtd"
+                "sudo ufw allow in on virbr0 to any port 67 proto udp comment 'VKing libvirt DHCP' && \
+                 sudo ufw allow in on virbr0 to any port 53 proto udp comment 'VKing libvirt DNS' && \
+                 sudo ufw allow in on virbr0 to any port 53 proto tcp comment 'VKing libvirt DNS' && \
+                 sudo ufw route allow in on virbr0 comment 'VKing libvirt NAT out' && \
+                 sudo ufw route allow out on virbr0 comment 'VKing libvirt NAT in' && \
+                 sudo ufw reload && sudo systemctl restart libvirtd"
                     .into(),
             ),
         });
@@ -301,12 +331,11 @@ fn check_firewall_virbr0() -> Option<SetupCheckItem> {
             id: "firewall",
             title: "IPv4 forwarding (NAT networking)",
             severity: SetupSeverity::Warning,
-            detail: "Kernel net.ipv4.ip_forward is 0; VMs on NAT 'default' cannot reach external networks."
+            detail: "Kernel net.ipv4.ip_forward is 0; restart libvirt's 'default' NAT network so \
+                     libvirt enables forwarding while NAT VMs are active."
                 .into(),
             fix_command: Some(
-                "echo 'net.ipv4.ip_forward = 1' | sudo tee /etc/sysctl.d/99-vking-libvirt.conf && \
-                 sudo sysctl --system"
-                    .into(),
+                "sudo virsh net-destroy default ; sudo virsh net-start default".into(),
             ),
         });
     }

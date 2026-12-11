@@ -329,20 +329,22 @@ EOF
         fi
     fi
 
-    # Configure active host firewalls so virbr0 DHCP (67/68), DNS (53), and NAT forwarding work.
+    # Configure active host firewalls so virbr0 DHCP (67/udp), DNS (53/udp+tcp), and NAT forwarding work
+    # without exposing arbitrary host ports to VMs.
     if command -v ufw >/dev/null 2>&1 && sudo ufw status 2>/dev/null | grep -q "Status: active"; then
-        log "Detected active UFW firewall — allowing VM bridge traffic, DHCP/DNS & NAT on virbr0..."
-        # Prevent `ufw reload` from resetting net.ipv4.ip_forward back to 0.
-        if [[ -f /etc/ufw/sysctl.conf ]] && grep -qE '^#\s*net/ipv4/ip_forward=1' /etc/ufw/sysctl.conf; then
-            sudo sed -i 's|^#\s*net/ipv4/ip_forward=1|net/ipv4/ip_forward=1|' /etc/ufw/sysctl.conf
-        fi
-        sudo ufw allow in on virbr0 comment "${APP_NAME} libvirt bridge in" >/dev/null || true
-        sudo ufw allow out on virbr0 comment "${APP_NAME} libvirt bridge out" >/dev/null || true
+        log "Detected active UFW firewall — allowing VM DHCP/DNS & NAT forwarding on virbr0..."
+        # Remove older broad virbr0 host-input rules if present from earlier setup runs.
+        sudo ufw --force delete allow in on virbr0 >/dev/null 2>&1 || true
+        sudo ufw --force delete allow out on virbr0 >/dev/null 2>&1 || true
+        # Allow only DHCP (67/udp) and DNS (53/udp, 53/tcp) from VMs to the host on virbr0.
+        sudo ufw allow in on virbr0 to any port 67 proto udp comment "${APP_NAME} libvirt DHCP" >/dev/null || true
+        sudo ufw allow in on virbr0 to any port 53 proto udp comment "${APP_NAME} libvirt DNS" >/dev/null || true
+        sudo ufw allow in on virbr0 to any port 53 proto tcp comment "${APP_NAME} libvirt DNS" >/dev/null || true
+        # Allow NAT packet forwarding through virbr0.
         sudo ufw route allow in on virbr0 comment "${APP_NAME} libvirt NAT out" >/dev/null || true
         sudo ufw route allow out on virbr0 comment "${APP_NAME} libvirt NAT in" >/dev/null || true
         sudo ufw reload >/dev/null 2>&1 || true
-        sudo sysctl -w net.ipv4.ip_forward=1 >/dev/null 2>&1 || true
-        # Re-sync libvirt's dynamic NAT/MASQUERADE rules AFTER ufw reload without stopping running VMs.
+        # Re-sync libvirt's NAT/MASQUERADE rules and ip_forward AFTER ufw reload.
         reload_libvirt_networking
     elif command -v firewall-cmd >/dev/null 2>&1 && systemctl is-active --quiet firewalld 2>/dev/null; then
         log "Detected active firewalld — binding virbr0 to libvirt zone..."
