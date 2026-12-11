@@ -28,6 +28,23 @@ use crate::model::{GraphicsKind, SnapshotInfo, UsbHostDevice, VmState, VmSummary
 
 const STATS_INTERVAL: Duration = Duration::from_secs(1);
 
+/// Local libvirt URIs accepted by VKing v1 (remote hosts are out of scope so local
+/// disk cleanup and host diagnostics can never run against a remote host's paths).
+pub const ALLOWED_LOCAL_URIS: &[&str] = &["qemu:///system", "qemu:///session", "test:///default"];
+
+/// Ensure `uri` is one of the allowed local libvirt URIs.
+pub fn validate_local_uri(uri: &str) -> CoreResult<()> {
+    if ALLOWED_LOCAL_URIS.contains(&uri) {
+        Ok(())
+    } else {
+        Err(CoreError::Validation(format!(
+            "unsupported libvirt URI '{uri}': {} only supports local URIs ({})",
+            crate::APP_NAME,
+            ALLOWED_LOCAL_URIS.join(", ")
+        )))
+    }
+}
+
 enum WorkerCmd {
     SetStatsVisible(bool),
     LifecycleSignal(RawLifecycleEvent),
@@ -121,6 +138,7 @@ impl LibvirtBackend {
     /// Connect to libvirt (e.g. `qemu:///system` or `test:///default`) on a dedicated worker thread.
     pub fn connect(uri: impl Into<String>) -> CoreResult<Arc<Self>> {
         let uri = uri.into();
+        validate_local_uri(&uri)?;
         ensure_event_loop_running();
 
         let (cmd_tx, cmd_rx) = mpsc::channel::<WorkerCmd>();

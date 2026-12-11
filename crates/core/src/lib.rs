@@ -23,5 +23,5 @@ pub const DEFAULT_LIBVIRT_URI: &str = "qemu:///system";
 
 pub use backend::{Backend, BackendEvent, DeleteOptions, GraphicsStream};
 pub use error::{CoreError, CoreResult};
-pub use libvirt::LibvirtBackend;
+pub use libvirt::{ALLOWED_LOCAL_URIS, LibvirtBackend, validate_local_uri};
 pub use model::*;

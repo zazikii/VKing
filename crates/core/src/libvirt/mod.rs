@@ -3,7 +3,7 @@ pub mod parse;
 pub mod stats;
 pub mod worker;
 
-pub use worker::LibvirtBackend;
+pub use worker::{ALLOWED_LOCAL_URIS, LibvirtBackend, validate_local_uri};
 
 #[cfg(test)]
 mod tests {
@@ -164,5 +164,31 @@ mod tests {
             second_path,
             std::path::PathBuf::from("/var/lib/libvirt/images/vmui-test-disk-2.qcow2")
         );
+    }
+
+    #[test]
+    fn refuses_remote_and_unknown_libvirt_uris() {
+        for ok_uri in ["qemu:///system", "qemu:///session", "test:///default"] {
+            assert!(
+                validate_local_uri(ok_uri).is_ok(),
+                "expected '{ok_uri}' to be accepted"
+            );
+        }
+        for bad_uri in [
+            "qemu+ssh://host/system",
+            "qemu+tls://example.com/system",
+            "qemu+tcp://127.0.0.1/system",
+            "qemu:///system?socket=/tmp/foo",
+            "",
+        ] {
+            assert!(
+                validate_local_uri(bad_uri).is_err(),
+                "expected '{bad_uri}' to be rejected"
+            );
+            assert!(
+                LibvirtBackend::connect(bad_uri).is_err(),
+                "expected connect('{bad_uri}') to fail before opening libvirt"
+            );
+        }
     }
 }

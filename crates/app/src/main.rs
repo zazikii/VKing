@@ -14,7 +14,7 @@ use std::time::Instant;
 
 use gtk4::Application;
 use gtk4::prelude::*;
-use vmui_core::{APP_ID, APP_NAME, DEFAULT_LIBVIRT_URI};
+use vmui_core::{APP_ID, APP_NAME, DEFAULT_LIBVIRT_URI, validate_local_uri};
 
 struct CliOptions {
     uri: String,
@@ -40,7 +40,7 @@ fn parse_cli() -> CliOptions {
                     "{APP_NAME} — fast native KVM/QEMU virtual machine manager\n\n\
                      USAGE:\n  {APP_NAME} [OPTIONS]\n\n\
                      OPTIONS:\n  \
-                       --uri <URI>        Libvirt connection URI (default: {DEFAULT_LIBVIRT_URI})\n  \
+                       --uri <URI>        Local libvirt URI: qemu:///system, qemu:///session, or test:///default (default: {DEFAULT_LIBVIRT_URI})\n  \
                        --bench-startup    Measure startup-to-usable-VM-list time and RSS, then exit\n  \
                        -h, --help         Show help"
                 );
@@ -72,6 +72,10 @@ fn main() {
     }
 
     let opts = parse_cli();
+    if let Err(err) = validate_local_uri(&opts.uri) {
+        eprintln!("{err}");
+        std::process::exit(1);
+    }
     let app = Application::builder().application_id(APP_ID).build();
 
     app.connect_startup(|_| {
