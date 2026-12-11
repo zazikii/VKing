@@ -165,26 +165,26 @@ impl AudioOutHandler for DbusAudioOut {
 fn decode_pcm_to_f32(pcm: &PCMInfo, data: &[u8], out: &mut VecDeque<f32>) {
     match (pcm.bits, pcm.is_float, pcm.is_signed, pcm.be) {
         (16, false, true, false) => {
-            for chunk in data.chunks_exact(2) {
-                let s = i16::from_le_bytes([chunk[0], chunk[1]]);
+            for &chunk in data.as_chunks::<2>().0 {
+                let s = i16::from_le_bytes(chunk);
                 out.push_back(f32::from(s) / 32768.0);
             }
         }
         (16, false, true, true) => {
-            for chunk in data.chunks_exact(2) {
-                let s = i16::from_be_bytes([chunk[0], chunk[1]]);
+            for &chunk in data.as_chunks::<2>().0 {
+                let s = i16::from_be_bytes(chunk);
                 out.push_back(f32::from(s) / 32768.0);
             }
         }
         (32, true, _, false) => {
-            for chunk in data.chunks_exact(4) {
-                let s = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            for &chunk in data.as_chunks::<4>().0 {
+                let s = f32::from_le_bytes(chunk);
                 out.push_back(s.clamp(-1.0, 1.0));
             }
         }
         (32, false, true, false) => {
-            for chunk in data.chunks_exact(4) {
-                let s = i32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            for &chunk in data.as_chunks::<4>().0 {
+                let s = i32::from_le_bytes(chunk);
                 out.push_back((s as f64 / 2_147_483_648.0) as f32);
             }
         }
