@@ -24,9 +24,10 @@ Built with Rust, GTK 4, libvirt, and zero-copy QEMU D-Bus DMABUF graphics — ze
   <a href="LICENSE">
     <img src="https://img.shields.io/badge/License-MIT-38bdf8" alt="MIT License"/>
   </a>
+  <img src="https://img.shields.io/badge/Built%20with-AI-8b5cf6" alt="Built with AI"/>
 </p>
 
-[Install](#quick-start-cachyos--arch-linux) ·
+[Install](#quick-start-any-linux-distro) ·
 [Features](#features) ·
 [GPU Support](#automatic-gpu--display-support) ·
 [Architecture](#architecture) ·
@@ -35,6 +36,8 @@ Built with Rust, GTK 4, libvirt, and zero-copy QEMU D-Bus DMABUF graphics — ze
 [Contributing](CONTRIBUTING.md)
 
 </div>
+
+> **AI Disclosure:** VKing is designed and built with AI assistance. All code is compiled, linted (`clippy -D warnings`), tested against libvirt's `test:///default` driver, and verified on real Linux hardware, but please review scripts and configurations before using them in sensitive environments.
 
 ---
 
@@ -48,9 +51,11 @@ Built with Rust, GTK 4, libvirt, and zero-copy QEMU D-Bus DMABUF graphics — ze
 
 ---
 
-## Quick Start (CachyOS / Arch Linux)
+## Quick Start (Any Linux Distro)
 
 ### One-command setup & install
+
+Works automatically on **Arch / CachyOS / Manjaro / EndeavourOS** (`pacman`), **Debian / Ubuntu / Linux Mint / Pop!_OS** (`apt`), **Fedora / RHEL / Nobara** (`dnf`), **openSUSE** (`zypper`), and **Void Linux** (`xbps`), plus any other distro with GTK 4.14+, libvirt, and QEMU installed:
 
 ```bash
 git clone https://github.com/zazikii/VKing.git
@@ -58,7 +63,7 @@ cd VKing
 ./setup.sh
 ```
 
-`setup.sh` never runs as root (calling `sudo` only where needed). It installs official `core`/`extra` packages, initializes Rust stable, enables libvirt, configures user groups (`libvirt`, `kvm`), activates the `default` NAT network and `default` storage pool, opens `virbr0` DHCP/DNS/NAT in UFW or firewalld if active, checks btrfs copy-on-write on `/var/lib/libvirt/images` (explaining the speed vs. checksums trade-off and letting you choose), and installs `~/.local/bin/vking` plus icon & desktop launcher.
+`setup.sh` never runs as root (calling `sudo` only where needed). It detects your package manager and init system (`systemd`, `OpenRC`, `runit`), installs native dependencies and Rust ≥ 1.92, enables libvirt, configures user groups (`libvirt`, `kvm`), enables IPv4 forwarding, activates the `default` NAT network and `default` storage pool, opens `virbr0` bridge/DHCP/DNS/NAT in **UFW** or **firewalld** if active (and resyncs libvirt rules), checks btrfs copy-on-write on `/var/lib/libvirt/images` (explaining the speed vs. checksums trade-off and letting you choose), and installs `~/.local/bin/vking` plus icon & desktop launcher.
 
 ### Updating VKing
 
@@ -69,14 +74,29 @@ cd VKing
 ```
 
 <details>
-<summary><strong>Manual build & install steps</strong></summary>
+<summary><strong>Manual build & install steps (Arch / Debian / Fedora / openSUSE)</strong></summary>
 
 ```bash
-# 1. Install native dependencies (official Arch / CachyOS core & extra repos)
-sudo pacman -S --needed \
-  base-devel pkgconf rustup gtk4 libvirt qemu-desktop \
-  edk2-ovmf swtpm virtiofsd dnsmasq iptables-nft usbredir \
-  dmidecode ttf-jetbrains-mono
+# 1. Install native packages for your distro:
+
+# Arch / CachyOS / EndeavourOS / Manjaro:
+sudo pacman -S --needed base-devel pkgconf rustup gtk4 libvirt qemu-desktop \
+  edk2-ovmf swtpm virtiofsd dnsmasq iptables-nft usbredir alsa-lib acl dmidecode ttf-jetbrains-mono
+
+# Debian / Ubuntu (24.04+) / Linux Mint / Pop!_OS:
+sudo apt update && sudo apt install -y build-essential pkg-config curl \
+  libgtk-4-dev libvirt-dev libvirt-daemon-system libvirt-clients qemu-system-x86 qemu-utils \
+  ovmf swtpm swtpm-tools virtiofsd dnsmasq-base libusbredirhost-dev libasound2-dev acl dmidecode fonts-jetbrains-mono
+
+# Fedora / RHEL / Nobara:
+sudo dnf install -y gcc gcc-c++ make pkgconf-pkg-config gtk4-devel libvirt libvirt-devel \
+  libvirt-daemon-kvm qemu-kvm qemu-ui-dbus qemu-device-display-virtio-gpu-gl qemu-audio-dbus \
+  edk2-ovmf swtpm swtpm-tools virtiofsd dnsmasq usbredir-devel alsa-lib-devel acl dmidecode jetbrains-mono-fonts
+
+# openSUSE Tumbleweed / Leap:
+sudo zypper install -y gcc gcc-c++ make pkg-config gtk4-devel libvirt libvirt-devel \
+  libvirt-daemon-qemu qemu-x86 qemu-ovmf-x86_64 swtpm virtiofsd dnsmasq usbredir-devel \
+  alsa-devel acl dmidecode jetbrains-mono-fonts
 
 # 2. Ensure Rust stable (>= 1.92)
 rustup default stable
@@ -92,12 +112,12 @@ sudo virsh pool-build default || true
 sudo virsh pool-start default || true
 sudo virsh pool-autostart default || true
 
-# If UFW is active (default on CachyOS), allow VM DHCP/DNS/NAT on virbr0:
-sudo ufw allow in on virbr0 to any port 67 proto udp
-sudo ufw allow in on virbr0 to any port 53
-sudo ufw route allow in on virbr0
-sudo ufw route allow out on virbr0
-sudo ufw reload
+# If UFW is active, allow VM bridge/DHCP/DNS/NAT on virbr0 and resync libvirt:
+sudo ufw allow in on virbr0 && sudo ufw allow out on virbr0
+sudo ufw route allow in on virbr0 && sudo ufw route allow out on virbr0
+echo 'net.ipv4.ip_forward = 1' | sudo tee /etc/sysctl.d/99-vking-libvirt.conf
+sudo sysctl -w net.ipv4.ip_forward=1
+sudo ufw reload && sudo systemctl restart libvirtd
 
 # Log out and back in (or run `newgrp libvirt` in the current shell)
 

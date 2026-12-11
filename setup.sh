@@ -1,14 +1,17 @@
 #!/usr/bin/env bash
-# Setup script for CachyOS / Arch Linux:
-# - Installs native packages & Rust toolchain
-# - Configures libvirt, user groups, default NAT network, firewall rules, storage pool, and btrfs CoW
-# - Builds, lints, tests, and installs VKing
+# Universal Linux setup & installer for VKing:
+# - Auto-detects distro package manager (Arch/CachyOS, Debian/Ubuntu, Fedora/RHEL, openSUSE, Void, or generic)
+# - Installs native GTK 4, libvirt, QEMU, OVMF, swtpm, virtiofsd, dnsmasq, usbredir & Rust >= 1.92
+# - Configures libvirt, user groups, default NAT network, UFW/firewalld virbr0 rules,
+#   IPv4 forwarding, default storage pool, and btrfs copy-on-write check
+# - Builds, lints, tests, and installs VKing (~/.local/bin/vking + desktop icon & launcher)
 
 set -euo pipefail
 
 # Application display name and binary name kept in one place.
 readonly APP_NAME="VKing"
 readonly BIN_NAME="vking"
+readonly MIN_RUST_MINOR=92
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 INSTALL_DIR="${HOME}/.local/bin"
@@ -19,14 +22,14 @@ GROUP_CHANGED=0
 
 usage() {
     cat <<EOF
-${APP_NAME} CachyOS / Arch Linux setup & installer
+${APP_NAME} universal Linux setup & installer
 
 USAGE:
   ./setup.sh [OPTIONS]
 
 OPTIONS:
   --prefix <DIR>         Install binary into DIR (default: ~/.local/bin)
-  --skip-system          Skip pacman, libvirt, group, and btrfs setup; only build & install
+  --skip-system          Skip package, libvirt, firewall, group, and btrfs setup; only build & install
   --disable-btrfs-cow    Disable btrfs copy-on-write on /var/lib/libvirt/images without prompting
   --no-prompt            Non-interactive mode (leaves btrfs CoW unchanged unless --disable-btrfs-cow is set)
   -h, --help             Show this help
@@ -73,58 +76,284 @@ if [[ "${EUID}" -eq 0 ]]; then
 fi
 
 if [[ "$(uname -s)" != "Linux" ]]; then
-    err "This setup script targets CachyOS / Arch Linux (detected: $(uname -s))."
+    err "This setup script targets Linux (detected: $(uname -s))."
     exit 1
 fi
 
-setup_system() {
-    if ! command -v pacman >/dev/null 2>&1; then
-        err "pacman not found. This script expects CachyOS or Arch Linux."
-        exit 1
-    fi
+rust_meets_minimum() {
+    command -v rustc >/dev/null 2>&1 || return 1
+    local ver major minor
+    ver="$(rustc --version | awk '{print $2}')"
+    major="${ver%%.*}"
+    minor="${ver#*.}"
+    minor="${minor%%.*}"
+    [[ "${major}" -gt 1 ]] || { [[ "${major}" -eq 1 ]] && [[ "${minor}" -ge "${MIN_RUST_MINOR}" ]]; }
+}
 
-    log "Installing system packages via pacman..."
-    local pkgs=(
-        base-devel
-        pkgconf
-        gtk4
-        libvirt
-        qemu-desktop
-        edk2-ovmf
-        swtpm
-        virtiofsd
-        dnsmasq
-        usbredir
-        dmidecode
-        ttf-jetbrains-mono
-    )
-
-    # Default NAT networking needs nftables or iptables-nft. Avoid conflicting with an existing backend.
-    if ! pacman -Qi iptables-nft >/dev/null 2>&1 && ! pacman -Qi nftables >/dev/null 2>&1; then
-        if pacman -Qi iptables >/dev/null 2>&1; then
-            warn "Legacy 'iptables' is installed; skipping 'iptables-nft' to avoid a pacman conflict. Ensure libvirt default NAT works or switch to iptables-nft/nftables."
-        else
-            pkgs+=(iptables-nft)
+install_packages() {
+    if command -v pacman >/dev/null 2>&1; then
+        log "Detected pacman (Arch / CachyOS / Manjaro / EndeavourOS) — installing dependencies..."
+        local pkgs=(
+            base-devel
+            pkgconf
+            gtk4
+            libvirt
+            qemu-desktop
+            edk2-ovmf
+            swtpm
+            virtiofsd
+            dnsmasq
+            usbredir
+            alsa-lib
+            acl
+            dmidecode
+            ttf-jetbrains-mono
+        )
+        if ! pacman -Qi iptables-nft >/dev/null 2>&1 && ! pacman -Qi nftables >/dev/null 2>&1; then
+            if pacman -Qi iptables >/dev/null 2>&1; then
+                warn "Legacy 'iptables' is installed; skipping 'iptables-nft' to avoid a pacman conflict."
+            else
+                pkgs+=(iptables-nft)
+            fi
         fi
+        if ! command -v cargo >/dev/null 2>&1 && ! command -v rustup >/dev/null 2>&1; then
+            pkgs+=(rustup)
+        fi
+        sudo pacman -S --needed --noconfirm "${pkgs[@]}"
+
+    elif command -v apt-get >/dev/null 2>&1; then
+        log "Detected apt (Debian / Ubuntu / Linux Mint / Pop!_OS) — installing dependencies..."
+        sudo apt-get update
+        sudo apt-get install -y \
+            build-essential \
+            pkg-config \
+            curl \
+            libgtk-4-dev \
+            libvirt-dev \
+            libvirt-daemon-system \
+            libvirt-clients \
+            qemu-system-x86 \
+            qemu-utils \
+            ovmf \
+            dnsmasq-base \
+            libusbredirhost-dev \
+            libasound2-dev \
+            acl \
+            dmidecode \
+            fonts-jetbrains-mono
+        # Optional packages whose names vary across Debian/Ubuntu releases
+        sudo apt-get install -y swtpm swtpm-tools >/dev/null 2>&1 || warn "Optional package 'swtpm' unavailable in apt (needed for Windows 11 TPM 2.0)."
+        sudo apt-get install -y virtiofsd >/dev/null 2>&1 || warn "Optional package 'virtiofsd' unavailable in apt (needed for shared folders)."
+
+    elif command -v dnf >/dev/null 2>&1; then
+        log "Detected dnf (Fedora / RHEL / Nobara / Alma / Rocky) — installing dependencies..."
+        sudo dnf install -y \
+            gcc \
+            gcc-c++ \
+            make \
+            pkgconf-pkg-config \
+            curl \
+            gtk4-devel \
+            libvirt \
+            libvirt-devel \
+            libvirt-daemon-kvm \
+            qemu-kvm \
+            edk2-ovmf \
+            swtpm \
+            swtpm-tools \
+            virtiofsd \
+            dnsmasq \
+            usbredir-devel \
+            alsa-lib-devel \
+            acl \
+            dmidecode \
+            jetbrains-mono-fonts
+        # Fedora splits QEMU display plugins into subpackages
+        sudo dnf install -y qemu-ui-dbus qemu-device-display-virtio-gpu-gl qemu-audio-dbus >/dev/null 2>&1 || true
+
+    elif command -v zypper >/dev/null 2>&1; then
+        log "Detected zypper (openSUSE Tumbleweed / Leap) — installing dependencies..."
+        sudo zypper --non-interactive install --no-recommends \
+            gcc \
+            gcc-c++ \
+            make \
+            pkg-config \
+            curl \
+            gtk4-devel \
+            libvirt \
+            libvirt-devel \
+            libvirt-daemon-qemu \
+            qemu-x86 \
+            qemu-ovmf-x86_64 \
+            swtpm \
+            virtiofsd \
+            dnsmasq \
+            usbredir-devel \
+            alsa-devel \
+            acl \
+            dmidecode \
+            jetbrains-mono-fonts
+
+    elif command -v xbps-install >/dev/null 2>&1; then
+        log "Detected xbps (Void Linux) — installing dependencies..."
+        sudo xbps-install -Sy \
+            base-devel \
+            pkg-config \
+            curl \
+            gtk4-devel \
+            libvirt \
+            libvirt-devel \
+            qemu \
+            edk2-ovmf \
+            swtpm \
+            dnsmasq \
+            usbredir-devel \
+            alsa-lib-devel \
+            acl \
+            dmidecode \
+            font-jetbrains-mono-ttf
+
+    else
+        warn "Unrecognized package manager (NixOS / Gentoo / Alpine / custom Linux)."
+        warn "Ensure these native libraries & tools are available: gtk4 (>=4.14), libvirt, qemu, ovmf, dnsmasq, usbredir, alsa-lib, acl, pkg-config, rust >= 1.${MIN_RUST_MINOR}."
     fi
+}
 
-    if ! command -v cargo >/dev/null 2>&1 && ! command -v rustup >/dev/null 2>&1; then
-        pkgs+=(rustup)
-    fi
+ensure_rust_toolchain() {
+    export PATH="${HOME}/.cargo/bin:${PATH}"
 
-    sudo pacman -S --needed --noconfirm "${pkgs[@]}"
-
-    # Ensure Rust stable toolchain + rustfmt + clippy are available.
     if command -v rustup >/dev/null 2>&1; then
         if ! rustup show active-toolchain >/dev/null 2>&1; then
             log "Initializing Rust stable toolchain via rustup..."
             rustup default stable
+        elif ! rust_meets_minimum; then
+            log "Updating Rust stable toolchain to >= 1.${MIN_RUST_MINOR}..."
+            rustup update stable
         fi
         rustup component add rustfmt clippy >/dev/null 2>&1 || true
-    elif ! command -v cargo >/dev/null 2>&1; then
-        err "cargo was not found after package installation."
+    elif ! rust_meets_minimum; then
+        if command -v curl >/dev/null 2>&1; then
+            log "Installing Rust stable (>= 1.${MIN_RUST_MINOR}) via rustup.rs..."
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable --component rustfmt,clippy
+            export PATH="${HOME}/.cargo/bin:${PATH}"
+        else
+            err "Rust >= 1.${MIN_RUST_MINOR} is required, and neither rustup nor curl was found."
+            exit 1
+        fi
+    fi
+
+    if ! command -v cargo >/dev/null 2>&1; then
+        err "cargo was not found after toolchain setup."
         exit 1
     fi
+}
+
+enable_libvirt_service() {
+    if command -v systemctl >/dev/null 2>&1; then
+        if systemctl is-active --quiet virtqemud.socket 2>/dev/null || systemctl is-active --quiet virtqemud.service 2>/dev/null; then
+            log "Modular libvirt daemon (virtqemud) is active."
+            sudo systemctl enable --now virtqemud.socket virtnetworkd.socket virtstoraged.socket >/dev/null 2>&1 || true
+        elif systemctl list-unit-files libvirtd.service >/dev/null 2>&1; then
+            log "Enabling and starting libvirtd.service..."
+            sudo systemctl enable --now libvirtd.service
+        else
+            log "Enabling and starting modular libvirt sockets..."
+            sudo systemctl enable --now virtqemud.socket virtnetworkd.socket virtstoraged.socket >/dev/null 2>&1 || true
+        fi
+    elif command -v rc-service >/dev/null 2>&1; then
+        log "Enabling and starting libvirtd (OpenRC)..."
+        sudo rc-update add libvirtd default >/dev/null 2>&1 || true
+        sudo rc-service libvirtd start || true
+    elif command -v sv >/dev/null 2>&1 && [[ -d /etc/sv/libvirtd ]]; then
+        log "Enabling libvirtd (runit)..."
+        sudo ln -sf /etc/sv/libvirtd /var/service/libvirtd
+        sudo sv up libvirtd || true
+    else
+        warn "Could not detect systemd/OpenRC/runit; ensure libvirtd is running."
+    fi
+}
+
+reload_libvirt_networking() {
+    if command -v systemctl >/dev/null 2>&1; then
+        if systemctl is-active --quiet virtnetworkd.service 2>/dev/null; then
+            sudo systemctl restart virtnetworkd.service >/dev/null 2>&1 || true
+        elif systemctl is-active --quiet libvirtd.service 2>/dev/null; then
+            sudo systemctl restart libvirtd.service >/dev/null 2>&1 || true
+        fi
+    elif command -v rc-service >/dev/null 2>&1; then
+        sudo rc-service libvirtd restart >/dev/null 2>&1 || true
+    fi
+}
+
+ensure_default_network_and_firewall() {
+    # Ensure kernel IPv4 forwarding is enabled persistently for NAT networking.
+    if [[ "$(cat /proc/sys/net/ipv4/ip_forward 2>/dev/null || echo 0)" != "1" ]]; then
+        log "Enabling net.ipv4.ip_forward=1 for VM NAT networking..."
+        echo "net.ipv4.ip_forward = 1" | sudo tee /etc/sysctl.d/99-vking-libvirt.conf >/dev/null
+        sudo sysctl -w net.ipv4.ip_forward=1 >/dev/null 2>&1 || true
+    fi
+
+    # Define 'default' NAT network if missing on distros that don't ship it pre-defined.
+    if command -v virsh >/dev/null 2>&1; then
+        if ! sudo virsh net-info default >/dev/null 2>&1; then
+            if [[ -f /usr/share/libvirt/networks/default.xml ]]; then
+                log "Defining libvirt 'default' NAT network from /usr/share/libvirt/networks/default.xml..."
+                sudo virsh net-define /usr/share/libvirt/networks/default.xml || true
+            else
+                log "Defining standard libvirt 'default' NAT network (192.168.122.0/24 on virbr0)..."
+                sudo virsh net-define /dev/stdin <<'EOF' || true
+<network>
+  <name>default</name>
+  <forward mode='nat'/>
+  <bridge name='virbr0' stp='on' delay='0'/>
+  <ip address='192.168.122.1' netmask='255.255.255.0'>
+    <dhcp>
+      <range start='192.168.122.2' end='192.168.122.254'/>
+    </dhcp>
+  </ip>
+</network>
+EOF
+            fi
+        fi
+
+        if sudo virsh net-info default >/dev/null 2>&1; then
+            if ! sudo virsh net-info default | grep -qE '^Active:\s+yes'; then
+                log "Starting libvirt 'default' network..."
+                sudo virsh net-start default || warn "Failed to start libvirt 'default' network; check firewall/dnsmasq."
+            fi
+            if ! sudo virsh net-info default | grep -qE '^Autostart:\s+yes'; then
+                log "Enabling autostart on libvirt 'default' network..."
+                sudo virsh net-autostart default || true
+            fi
+        fi
+    fi
+
+    # Configure active host firewalls so virbr0 DHCP (67/68), DNS (53), and NAT forwarding work.
+    if command -v ufw >/dev/null 2>&1 && sudo ufw status 2>/dev/null | grep -q "Status: active"; then
+        log "Detected active UFW firewall — allowing VM bridge traffic, DHCP/DNS & NAT on virbr0..."
+        # Prevent `ufw reload` from resetting net.ipv4.ip_forward back to 0.
+        if [[ -f /etc/ufw/sysctl.conf ]] && grep -qE '^#\s*net/ipv4/ip_forward=1' /etc/ufw/sysctl.conf; then
+            sudo sed -i 's|^#\s*net/ipv4/ip_forward=1|net/ipv4/ip_forward=1|' /etc/ufw/sysctl.conf
+        fi
+        sudo ufw allow in on virbr0 comment "${APP_NAME} libvirt bridge in" >/dev/null || true
+        sudo ufw allow out on virbr0 comment "${APP_NAME} libvirt bridge out" >/dev/null || true
+        sudo ufw route allow in on virbr0 comment "${APP_NAME} libvirt NAT out" >/dev/null || true
+        sudo ufw route allow out on virbr0 comment "${APP_NAME} libvirt NAT in" >/dev/null || true
+        sudo ufw reload >/dev/null 2>&1 || true
+        sudo sysctl -w net.ipv4.ip_forward=1 >/dev/null 2>&1 || true
+        # Re-sync libvirt's dynamic NAT/MASQUERADE rules AFTER ufw reload without stopping running VMs.
+        reload_libvirt_networking
+    elif command -v firewall-cmd >/dev/null 2>&1 && systemctl is-active --quiet firewalld 2>/dev/null; then
+        log "Detected active firewalld — binding virbr0 to libvirt zone..."
+        sudo firewall-cmd --zone=libvirt --add-interface=virbr0 --permanent >/dev/null 2>&1 || true
+        sudo firewall-cmd --reload >/dev/null 2>&1 || true
+        reload_libvirt_networking
+    fi
+}
+
+setup_system() {
+    install_packages
+    ensure_rust_toolchain
 
     # Check KVM availability.
     if [[ -e /dev/kvm ]]; then
@@ -175,14 +404,7 @@ setup_system() {
         log "${APP_NAME} will automatically default new VMs on this host to D-Bus P2P 2D shared-memory display."
     fi
 
-    # Enable and start libvirt (respecting modular virtqemud if already in use).
-    if systemctl is-active --quiet virtqemud.socket 2>/dev/null || systemctl is-active --quiet virtqemud.service 2>/dev/null; then
-        log "Modular libvirt daemon (virtqemud) is already active."
-        sudo systemctl enable --now virtqemud.socket virtnetworkd.socket virtstoraged.socket >/dev/null 2>&1 || true
-    else
-        log "Enabling and starting libvirtd.service..."
-        sudo systemctl enable --now libvirtd.service
-    fi
+    enable_libvirt_service
 
     # Add current user to libvirt (and kvm if present) so the app never runs as root.
     local groups_to_add=()
@@ -202,33 +424,7 @@ setup_system() {
         log "User '${USER}' already has required virtualization group membership."
     fi
 
-    # Ensure libvirt default NAT network exists, is active, and autostarts.
-    if sudo virsh net-info default >/dev/null 2>&1; then
-        if ! sudo virsh net-info default | grep -qE '^Active:\s+yes'; then
-            log "Starting libvirt 'default' network..."
-            sudo virsh net-start default || warn "Failed to start libvirt 'default' network; check firewall/dnsmasq."
-        fi
-        if ! sudo virsh net-info default | grep -qE '^Autostart:\s+yes'; then
-            log "Enabling autostart on libvirt 'default' network..."
-            sudo virsh net-autostart default || true
-        fi
-    else
-        warn "Libvirt 'default' network is not defined. Check /usr/share/libvirt/networks/default.xml."
-    fi
-
-    # Allow VM DHCP, DNS, and NAT forwarding on virbr0 when UFW (default on CachyOS) or firewalld is active.
-    if command -v ufw >/dev/null 2>&1 && sudo ufw status 2>/dev/null | grep -q "Status: active"; then
-        log "Detected active UFW firewall — allowing VM DHCP/DNS/NAT on virbr0..."
-        sudo ufw allow in on virbr0 to any port 67 proto udp comment "${APP_NAME} libvirt DHCP" >/dev/null || true
-        sudo ufw allow in on virbr0 to any port 53 comment "${APP_NAME} libvirt DNS" >/dev/null || true
-        sudo ufw route allow in on virbr0 comment "${APP_NAME} libvirt NAT out" >/dev/null || true
-        sudo ufw route allow out on virbr0 comment "${APP_NAME} libvirt NAT in" >/dev/null || true
-        sudo ufw reload >/dev/null 2>&1 || true
-    elif command -v firewall-cmd >/dev/null 2>&1 && systemctl is-active --quiet firewalld 2>/dev/null; then
-        log "Detected active firewalld — binding virbr0 to libvirt zone..."
-        sudo firewall-cmd --zone=libvirt --add-interface=virbr0 --permanent >/dev/null 2>&1 || true
-        sudo firewall-cmd --reload >/dev/null 2>&1 || true
-    fi
+    ensure_default_network_and_firewall
 
     # Check btrfs Copy-on-Write on /var/lib/libvirt/images and let the user decide.
     local images_dir="/var/lib/libvirt/images"
@@ -266,19 +462,21 @@ setup_system() {
     fi
 
     # Ensure libvirt 'default' storage pool exists, is active, and autostarts.
-    if ! sudo virsh pool-info default >/dev/null 2>&1; then
-        log "Defining libvirt 'default' storage pool at ${images_dir}..."
-        sudo virsh pool-define-as default dir --target "${images_dir}" || warn "Failed to define libvirt 'default' storage pool."
-    fi
-    if sudo virsh pool-info default >/dev/null 2>&1; then
-        if ! sudo virsh pool-info default | grep -qE '^State:\s+running'; then
-            log "Starting libvirt 'default' storage pool..."
-            sudo virsh pool-build default >/dev/null 2>&1 || true
-            sudo virsh pool-start default || warn "Failed to start libvirt 'default' storage pool."
+    if command -v virsh >/dev/null 2>&1; then
+        if ! sudo virsh pool-info default >/dev/null 2>&1; then
+            log "Defining libvirt 'default' storage pool at ${images_dir}..."
+            sudo virsh pool-define-as default dir --target "${images_dir}" || warn "Failed to define libvirt 'default' storage pool."
         fi
-        if ! sudo virsh pool-info default | grep -qE '^Autostart:\s+yes'; then
-            log "Enabling autostart on libvirt 'default' storage pool..."
-            sudo virsh pool-autostart default || true
+        if sudo virsh pool-info default >/dev/null 2>&1; then
+            if ! sudo virsh pool-info default | grep -qE '^State:\s+running'; then
+                log "Starting libvirt 'default' storage pool..."
+                sudo virsh pool-build default >/dev/null 2>&1 || true
+                sudo virsh pool-start default || warn "Failed to start libvirt 'default' storage pool."
+            fi
+            if ! sudo virsh pool-info default | grep -qE '^Autostart:\s+yes'; then
+                log "Enabling autostart on libvirt 'default' storage pool..."
+                sudo virsh pool-autostart default || true
+            fi
         fi
     fi
 }
@@ -310,6 +508,7 @@ EOF
 }
 
 build_and_install() {
+    export PATH="${HOME}/.cargo/bin:${PATH}"
     mkdir -p "${INSTALL_DIR}"
 
     if [[ -f "${SCRIPT_DIR}/Cargo.toml" ]]; then

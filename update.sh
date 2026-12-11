@@ -21,7 +21,7 @@ USAGE:
   ./update.sh [OPTIONS]
 
 OPTIONS:
-  --system          Also re-run system setup (pacman, libvirt, firewall, btrfs) via setup.sh
+  --system          Also re-run system setup (packages, libvirt, firewall, btrfs) via setup.sh
   --check           Run cargo fmt, clippy (-D warnings), and tests before installing
   --force           Rebuild and reinstall even if git is already up to date
   --prefix <DIR>    Install binary into DIR (default: ~/.local/bin)

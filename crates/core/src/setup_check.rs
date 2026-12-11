@@ -4,8 +4,40 @@
 use std::path::Path;
 
 use crate::backend::Backend;
-use crate::capabilities::{DEFAULT_STORAGE_DIR, probe_host_capabilities};
+use crate::capabilities::{DEFAULT_STORAGE_DIR, binary_exists, probe_host_capabilities};
 use crate::model::{SetupCheckItem, SetupSeverity};
+
+fn distro_install_cmd(
+    arch_pkgs: &str,
+    deb_pkgs: &str,
+    fedora_pkgs: &str,
+    suse_pkgs: &str,
+    void_pkgs: &str,
+) -> String {
+    if binary_exists("pacman") {
+        format!("sudo pacman -S --needed {arch_pkgs}")
+    } else if binary_exists("apt-get") {
+        format!("sudo apt update && sudo apt install -y {deb_pkgs}")
+    } else if binary_exists("dnf") {
+        format!("sudo dnf install -y {fedora_pkgs}")
+    } else if binary_exists("zypper") {
+        format!("sudo zypper install -y {suse_pkgs}")
+    } else if binary_exists("xbps-install") {
+        format!("sudo xbps-install -S {void_pkgs}")
+    } else {
+        format!("Install required packages ({arch_pkgs}) via your distro package manager")
+    }
+}
+
+fn libvirt_restart_cmd() -> &'static str {
+    if binary_exists("systemctl") {
+        "sudo systemctl enable --now libvirtd.service"
+    } else if binary_exists("rc-service") {
+        "sudo rc-update add libvirtd default && sudo rc-service libvirtd start"
+    } else {
+        "Start your system's libvirtd service"
+    }
+}
 
 /// Run all host setup checks. Execute on a worker thread (never on the UI thread).
 pub fn run_setup_checks(
@@ -66,7 +98,7 @@ pub fn run_setup_checks(
             detail: connection_error
                 .map(|e| format!("Could not connect to libvirt: {e}"))
                 .unwrap_or_else(|| "libvirt daemon is not running or unreachable.".into()),
-            fix_command: Some("sudo systemctl enable --now libvirtd.service".into()),
+            fix_command: Some(libvirt_restart_cmd().into()),
         });
     }
 
@@ -116,16 +148,23 @@ pub fn run_setup_checks(
             id: "network",
             title: "Libvirt 'default' NAT network",
             severity: SetupSeverity::Warning,
-            detail: "The 'default' network is inactive or missing (VMs will have no default internet)."
-                .into(),
-            fix_command: Some(
-                "sudo pacman -S --needed dnsmasq iptables-nft && sudo virsh net-start default && sudo virsh net-autostart default"
+            detail:
+                "The 'default' network is inactive or missing (VMs will have no default internet)."
                     .into(),
-            ),
+            fix_command: Some(format!(
+                "{} && sudo virsh net-start default && sudo virsh net-autostart default",
+                distro_install_cmd(
+                    "dnsmasq iptables-nft",
+                    "dnsmasq-base",
+                    "dnsmasq",
+                    "dnsmasq",
+                    "dnsmasq",
+                )
+            )),
         });
     }
 
-    // 5. Firewall check for virbr0 DHCP/DNS/NAT (CachyOS enables UFW by default)
+    // 5. Firewall & IPv4 forwarding check for virbr0 DHCP/DNS/NAT
     if let Some(fw_item) = check_firewall_virbr0() {
         items.push(fw_item);
     }
@@ -150,7 +189,13 @@ pub fn run_setup_checks(
             severity: SetupSeverity::Error,
             detail: "OVMF UEFI firmware was not detected (required for modern Linux & Windows 11 defaults)."
                 .into(),
-            fix_command: Some("sudo pacman -S --needed edk2-ovmf".into()),
+            fix_command: Some(distro_install_cmd(
+                "edk2-ovmf",
+                "ovmf",
+                "edk2-ovmf",
+                "qemu-ovmf-x86_64",
+                "edk2-ovmf",
+            )),
         });
     }
 
@@ -208,44 +253,65 @@ pub fn run_setup_checks(
 }
 
 fn check_firewall_virbr0() -> Option<SetupCheckItem> {
-    let ufw_conf = std::fs::read_to_string("/etc/ufw/ufw.conf").ok()?;
-    let enabled = ufw_conf
-        .lines()
-        .any(|l| l.trim().eq_ignore_ascii_case("ENABLED=yes"));
-    if !enabled {
-        return None;
-    }
-
-    // `/etc/ufw/user.rules` is often 0640 root:root; if readable and already mentions virbr0, pass cleanly.
-    let has_virbr0_rule = std::fs::read_to_string("/etc/ufw/user.rules")
-        .map(|rules| rules.contains("virbr0"))
+    let ip_forward_disabled = std::fs::read_to_string("/proc/sys/net/ipv4/ip_forward")
+        .map(|v| v.trim() == "0")
         .unwrap_or(false);
 
-    if has_virbr0_rule {
-        Some(SetupCheckItem {
-            id: "firewall",
-            title: "Firewall (UFW / virbr0)",
-            severity: SetupSeverity::Ok,
-            detail: "UFW rules for libvirt bridge 'virbr0' are configured.".into(),
-            fix_command: None,
+    let ufw_enabled = std::fs::read_to_string("/etc/ufw/ufw.conf")
+        .map(|c| {
+            c.lines()
+                .any(|l| l.trim().eq_ignore_ascii_case("ENABLED=yes"))
         })
-    } else {
-        Some(SetupCheckItem {
+        .unwrap_or(false);
+
+    if ufw_enabled {
+        let has_virbr0_rule = std::fs::read_to_string("/etc/ufw/user.rules")
+            .map(|rules| rules.contains("virbr0"))
+            .unwrap_or(false);
+
+        if has_virbr0_rule && !ip_forward_disabled {
+            return Some(SetupCheckItem {
+                id: "firewall",
+                title: "Firewall & NAT (UFW / virbr0)",
+                severity: SetupSeverity::Ok,
+                detail: "UFW rules for 'virbr0' and IPv4 forwarding are configured.".into(),
+                fix_command: None,
+            });
+        }
+        return Some(SetupCheckItem {
             id: "firewall",
-            title: "Firewall (UFW may block VM DHCP/DNS)",
+            title: "Firewall & NAT (UFW may block VM DHCP/internet)",
             severity: SetupSeverity::Warning,
-            detail: "UFW firewall is enabled. Without virbr0 rules, VMs cannot get an IP via DHCP \
-                     or reach the internet ('autoconfiguration failed')."
+            detail: "UFW firewall is enabled. Allow traffic & routing on virbr0, enable IPv4 \
+                     forwarding, reload UFW, and restart libvirtd so VMs receive a DHCP IP and \
+                     internet access."
                 .into(),
             fix_command: Some(
-                "sudo ufw allow in on virbr0 to any port 67 proto udp && \
-                 sudo ufw allow in on virbr0 to any port 53 && \
-                 sudo ufw route allow in on virbr0 && \
-                 sudo ufw route allow out on virbr0 && sudo ufw reload"
+                "sudo ufw allow in on virbr0 && sudo ufw allow out on virbr0 && \
+                 sudo ufw route allow in on virbr0 && sudo ufw route allow out on virbr0 && \
+                 sudo sysctl -w net.ipv4.ip_forward=1 && sudo ufw reload && \
+                 sudo systemctl restart libvirtd"
                     .into(),
             ),
-        })
+        });
     }
+
+    if ip_forward_disabled {
+        return Some(SetupCheckItem {
+            id: "firewall",
+            title: "IPv4 forwarding (NAT networking)",
+            severity: SetupSeverity::Warning,
+            detail: "Kernel net.ipv4.ip_forward is 0; VMs on NAT 'default' cannot reach external networks."
+                .into(),
+            fix_command: Some(
+                "echo 'net.ipv4.ip_forward = 1' | sudo tee /etc/sysctl.d/99-vking-libvirt.conf && \
+                 sudo sysctl --system"
+                    .into(),
+            ),
+        });
+    }
+
+    None
 }
 
 fn user_in_group(group_name: &str) -> bool {

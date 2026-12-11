@@ -30,6 +30,7 @@ pub fn probe_host_capabilities(backend: Option<&dyn Backend>) -> HostCapabilitie
     caps.virtiofsd_available = [
         "/usr/lib/virtiofsd",
         "/usr/libexec/virtiofsd",
+        "/usr/lib/qemu/virtiofsd",
         "/usr/bin/virtiofsd",
     ]
     .iter()
@@ -148,10 +149,21 @@ pub fn parse_domain_capabilities(xml: &str) -> HostCapabilities {
 
 pub fn find_ovmf_firmware() -> Option<PathBuf> {
     const CANDIDATES: &[&str] = &[
+        // Arch / CachyOS / EndeavourOS / Manjaro
         "/usr/share/edk2/x64/OVMF_CODE.4m.fd",
         "/usr/share/edk2-ovmf/x64/OVMF_CODE.4m.fd",
         "/usr/share/edk2/x64/OVMF_CODE.fd",
+        // Debian / Ubuntu / Mint / Pop!_OS
+        "/usr/share/OVMF/OVMF_CODE_4M.fd",
         "/usr/share/OVMF/OVMF_CODE.fd",
+        // Fedora / RHEL / Nobara
+        "/usr/share/edk2/ovmf/OVMF_CODE.fd",
+        "/usr/share/edk2/ovmf/OVMF_CODE.cc.fd",
+        // openSUSE
+        "/usr/share/qemu/ovmf-x86_64-4m-code.bin",
+        "/usr/share/qemu/ovmf-x86_64-code.bin",
+        // NixOS
+        "/run/libvirt/nix-ovmf/OVMF_CODE.fd",
     ];
     CANDIDATES.iter().map(PathBuf::from).find(|p| p.exists())
 }
