@@ -683,28 +683,69 @@ pub fn is_home_or_ancestor(candidate: &std::path::Path, home: &std::path::Path) 
     cand_norm == home_norm || home_norm.starts_with(&cand_norm)
 }
 
-/// Return a warning message if `source_dir` is `$HOME` or an ancestor of `$HOME`.
+/// Return a warning message if `source_dir` is `$HOME`, an ancestor of `$HOME`, a sensitive
+/// system directory (`/etc`, `/root`, `/boot`, `/var`, `/proc`, `/sys`, `/dev`), or contains a
+/// hidden dot-folder (such as `~/.ssh`, `~/.gnupg`, `~/.config`).
 pub fn shared_folder_home_warning(source_dir: &str, vm_name: &str) -> Option<String> {
-    let home_raw = std::path::PathBuf::from(std::env::var_os("HOME")?);
-    let home = std::fs::canonicalize(&home_raw).unwrap_or(home_raw);
     let cand_raw = std::path::Path::new(source_dir.trim());
-    let cand = std::fs::canonicalize(cand_raw).unwrap_or_else(|_| cand_raw.to_path_buf());
-    if is_home_or_ancestor(&cand, &home) {
-        let safe_name = if vm_name.trim().is_empty() {
-            "vm"
-        } else {
-            vm_name.trim()
-        };
-        Some(format!(
-            "Sharing '{}' exposes your home directory (including SSH keys, browser profiles, \
-             and shell rc files) to root-level access from inside the guest via virtiofsd.\n\n\
-             Use a dedicated folder such as ~/vm-share/{safe_name} instead (and consider \
-             mounting shared host filesystems with nosuid,nodev).",
-            cand.display()
-        ))
+    let cand_lex = normalize_lexical_path(cand_raw);
+    let cand = std::fs::canonicalize(cand_raw).unwrap_or_else(|_| cand_lex.clone());
+    let safe_name = if vm_name.trim().is_empty() {
+        "vm"
     } else {
-        None
+        vm_name.trim()
+    };
+
+    if let Some(home_raw) = std::env::var_os("HOME").map(std::path::PathBuf::from) {
+        let home = std::fs::canonicalize(&home_raw).unwrap_or(home_raw);
+        if is_home_or_ancestor(&cand, &home) || is_home_or_ancestor(&cand_lex, &home) {
+            return Some(format!(
+                "Sharing '{}' exposes your home directory (including SSH keys, browser profiles, \
+                 and shell rc files) to root-level access from inside the guest via virtiofsd.\n\n\
+                 Use a dedicated folder such as ~/vm-share/{safe_name} instead (and consider \
+                 mounting shared host filesystems with nosuid,nodev).",
+                cand_lex.display()
+            ));
+        }
     }
+
+    let sensitive_system = [
+        "/etc",
+        "/private/etc",
+        "/root",
+        "/boot",
+        "/var",
+        "/private/var",
+        "/proc",
+        "/sys",
+        "/dev",
+        "/run",
+    ];
+    if sensitive_system.iter().any(|prefix| {
+        let p = std::path::Path::new(prefix);
+        cand == p || cand.starts_with(p) || cand_lex == p || cand_lex.starts_with(p)
+    }) {
+        return Some(format!(
+            "Sharing system directory '{}' exposes host configuration or secrets (such as \
+             /etc/shadow or root files) to root-level virtiofsd access from inside the guest, \
+             even when mounted read-only.\n\n\
+             Use a dedicated folder such as ~/vm-share/{safe_name} instead.",
+            cand_lex.display()
+        ));
+    }
+
+    if crate::capabilities::has_hidden_path_component(&cand)
+        || crate::capabilities::has_hidden_path_component(&cand_lex)
+    {
+        return Some(format!(
+            "Sharing hidden path '{}' (e.g. .ssh, .gnupg, .config) exposes sensitive user \
+             credentials or configuration to root-level virtiofsd access from inside the guest.\n\n\
+             Use a dedicated folder such as ~/vm-share/{safe_name} instead.",
+            cand_lex.display()
+        ));
+    }
+
+    None
 }
 
 /// Add a `virtiofs` shared folder and ensure shared `memfd` memory backing exists.
@@ -1201,6 +1242,12 @@ mod tests {
             std::path::Path::new("/home/alice/vm-share/dev"),
             home
         ));
+
+        // Sensitive system directories & hidden dot-paths trigger explicit warnings.
+        assert!(shared_folder_home_warning("/etc", "dev").is_some());
+        assert!(shared_folder_home_warning("/root", "dev").is_some());
+        assert!(shared_folder_home_warning("/home/alice/.ssh", "dev").is_some());
+        assert!(shared_folder_home_warning("/srv/vm-share/dev", "dev").is_none());
     }
 
     #[test]

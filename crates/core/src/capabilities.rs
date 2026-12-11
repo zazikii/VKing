@@ -362,17 +362,78 @@ pub fn extract_permission_denied_path(err_msg: &str) -> Option<PathBuf> {
     }
 }
 
+/// Return `true` if any component of `path` starts with `.` (e.g. `.ssh`, `.gnupg`, `.config`).
+pub fn has_hidden_path_component(path: &Path) -> bool {
+    use std::path::Component;
+
+    path.components().any(|c| match c {
+        Component::Normal(seg) => seg.to_string_lossy().starts_with('.'),
+        _ => false,
+    })
+}
+
+/// Verify that `target_path` is explicitly declared in `xml` as read-only media
+/// (`<disk device='cdrom'>` or a `<disk>` containing `<readonly/>`).
+///
+/// Prevents the one-click ACL banner from ever granting access to arbitrary backing files
+/// or writable disks mentioned in QEMU error text.
+pub fn xml_has_readonly_media_path(xml: &str, target_path: &Path) -> bool {
+    let Ok(doc) = roxmltree::Document::parse(xml) else {
+        return false;
+    };
+    let Some(devices) = doc
+        .root_element()
+        .children()
+        .find(|n| n.has_tag_name("devices"))
+    else {
+        return false;
+    };
+    let canon_target = std::fs::canonicalize(target_path).ok();
+
+    for disk in devices.children().filter(|n| n.has_tag_name("disk")) {
+        let is_readonly_media = disk.attribute("device") == Some("cdrom")
+            || disk.children().any(|c| c.has_tag_name("readonly"));
+        if !is_readonly_media {
+            continue;
+        }
+        let Some(src_file) = disk
+            .children()
+            .find(|c| c.has_tag_name("source"))
+            .and_then(|s| s.attribute("file"))
+        else {
+            continue;
+        };
+        let src_path = Path::new(src_file);
+        if src_path == target_path {
+            return true;
+        }
+        if let (Some(ct), Ok(cs)) = (&canon_target, std::fs::canonicalize(src_path))
+            && ct == &cs
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Pure planner that decides which user-owned ancestor directories may receive a traverse ACL.
 ///
-/// Never includes `$HOME` itself or any ancestor of `$HOME`. If `file_path` lies inside `$HOME`
-/// and `$HOME` is not already world-traversable (e.g. `0700` on Arch/CachyOS), refuses with an
-/// explanation instead of weakening `$HOME` isolation.
+/// Never includes `$HOME` itself or any ancestor of `$HOME`, and refuses hidden dot-paths.
+/// If `file_path` lies inside `$HOME` and `$HOME` is not already world-traversable
+/// (e.g. `0700` on Arch/CachyOS), refuses with an explanation instead of weakening `$HOME` isolation.
 fn plan_acl_dirs(
     file_path: &Path,
     home_dir: Option<&Path>,
     is_owned_by_me: impl Fn(&Path) -> bool,
     home_is_traversable: bool,
 ) -> Result<Vec<PathBuf>, String> {
+    if has_hidden_path_component(file_path) {
+        return Err(format!(
+            "Refusing to grant QEMU ACL access to hidden path '{}' (dot-files and dot-folders \
+             such as .ssh, .gnupg, and .config are blocked). Move the media into {DEFAULT_STORAGE_DIR}.",
+            file_path.display()
+        ));
+    }
     if let Some(home) = home_dir
         && (file_path == home || file_path.starts_with(home))
         && !home_is_traversable
@@ -414,6 +475,13 @@ pub fn check_qemu_acl_eligibility(file_path: &Path) -> Result<(String, Vec<PathB
 
     if !file_path.exists() {
         return Err(format!("file does not exist: {}", file_path.display()));
+    }
+    if has_hidden_path_component(file_path) {
+        return Err(format!(
+            "Refusing to grant QEMU ACL access to hidden path '{}' (dot-files and dot-folders \
+             such as .ssh, .gnupg, and .config are blocked). Move the media into {DEFAULT_STORAGE_DIR}.",
+            file_path.display()
+        ));
     }
     if !binary_exists("setfacl") {
         return Err(format!(
@@ -535,6 +603,116 @@ pub fn revoke_qemu_acl(qemu_user: &str, paths: &[PathBuf]) {
         .args(["-x", &format!("u:{qemu_user}"), "--"])
         .args(&existing)
         .output();
+}
+
+/// Persistent state file tracking explicit QEMU ACL grants across app restarts
+/// (`$XDG_STATE_HOME/vking/acl-grants.tsv`, default `~/.local/state/vking/acl-grants.tsv`).
+pub fn acl_grants_state_path() -> PathBuf {
+    if let Some(xdg) = std::env::var_os("XDG_STATE_HOME")
+        && !xdg.is_empty()
+    {
+        return PathBuf::from(xdg).join("vking").join("acl-grants.tsv");
+    }
+    if let Some(home) = std::env::var_os("HOME")
+        && !home.is_empty()
+    {
+        return PathBuf::from(home)
+            .join(".local")
+            .join("state")
+            .join("vking")
+            .join("acl-grants.tsv");
+    }
+    PathBuf::from(".local/state/vking/acl-grants.tsv")
+}
+
+pub fn load_persisted_acl_grants() -> std::collections::HashMap<String, Vec<GrantedAcl>> {
+    let Ok(raw) = std::fs::read_to_string(acl_grants_state_path()) else {
+        return std::collections::HashMap::new();
+    };
+    parse_persisted_acl_grants(&raw)
+}
+
+pub fn save_persisted_acl_grants(
+    grants: &std::collections::HashMap<String, Vec<GrantedAcl>>,
+) -> crate::CoreResult<()> {
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+
+    let path = acl_grants_state_path();
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension(format!("tsv.tmp.{}", std::process::id()));
+    let content = serialize_persisted_acl_grants(grants);
+    let mut file = std::fs::File::create(&tmp)?;
+    file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    file.write_all(content.as_bytes())?;
+    file.sync_all()?;
+    drop(file);
+    std::fs::rename(&tmp, &path)?;
+    Ok(())
+}
+
+pub fn parse_persisted_acl_grants(raw: &str) -> std::collections::HashMap<String, Vec<GrantedAcl>> {
+    let mut map: std::collections::HashMap<String, Vec<GrantedAcl>> =
+        std::collections::HashMap::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let mut parts = trimmed.splitn(3, '\t');
+        let (Some(uuid), Some(qemu_user), Some(path_str)) =
+            (parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        if uuid.is_empty() || qemu_user.is_empty() || path_str.is_empty() {
+            continue;
+        }
+        let path = PathBuf::from(path_str);
+        let entries = map.entry(uuid.to_string()).or_default();
+        if let Some(existing) = entries.iter_mut().find(|g| g.qemu_user == qemu_user) {
+            if !existing.paths.contains(&path) {
+                existing.paths.push(path);
+            }
+        } else {
+            entries.push(GrantedAcl {
+                qemu_user: qemu_user.to_string(),
+                paths: vec![path],
+                summary: String::new(),
+            });
+        }
+    }
+    map
+}
+
+pub fn serialize_persisted_acl_grants(
+    grants: &std::collections::HashMap<String, Vec<GrantedAcl>>,
+) -> String {
+    let mut out = String::from("# VKing persisted QEMU ACL grants (uuid<TAB>qemu_user<TAB>path)\n");
+    let mut uuids: Vec<&String> = grants.keys().collect();
+    uuids.sort();
+    for uuid in uuids {
+        if uuid.contains(['\t', '\n', '\r']) {
+            continue;
+        }
+        if let Some(list) = grants.get(uuid) {
+            for grant in list {
+                if grant.qemu_user.contains(['\t', '\n', '\r']) {
+                    continue;
+                }
+                for path in &grant.paths {
+                    let p = path.to_string_lossy();
+                    if p.contains(['\t', '\n', '\r']) {
+                        continue;
+                    }
+                    out.push_str(&format!("{uuid}\t{}\t{p}\n", grant.qemu_user));
+                }
+            }
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -660,5 +838,82 @@ mod tests {
             dirs_out,
             vec![PathBuf::from("/srv/isos"), PathBuf::from("/srv/isos/linux")]
         );
+
+        // Hidden dot-paths (.ssh, .gnupg, .config, etc.) must always be refused.
+        assert!(has_hidden_path_component(Path::new(
+            "/home/alice/.ssh/id_ed25519"
+        )));
+        assert!(has_hidden_path_component(Path::new("/srv/.gnupg/key.iso")));
+        assert!(!has_hidden_path_component(Path::new(
+            "/srv/isos/ubuntu-26.04.iso"
+        )));
+        assert!(
+            plan_acl_dirs(
+                Path::new("/home/alice/.ssh/id_ed25519"),
+                Some(home),
+                |_| true,
+                true
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn xml_readonly_media_check_blocks_writable_disks_and_unknown_paths() {
+        let xml = r#"<domain type='kvm'>
+          <name>test</name>
+          <devices>
+            <disk type='file' device='disk'>
+              <source file='/srv/disks/writable.qcow2'/>
+              <target dev='vda' bus='virtio'/>
+            </disk>
+            <disk type='file' device='disk'>
+              <source file='/srv/disks/base-ro.qcow2'/>
+              <target dev='vdb' bus='virtio'/>
+              <readonly/>
+            </disk>
+            <disk type='file' device='cdrom'>
+              <source file='/srv/isos/linux.iso'/>
+              <target dev='sda' bus='sata'/>
+              <readonly/>
+            </disk>
+          </devices>
+        </domain>"#;
+
+        assert!(xml_has_readonly_media_path(
+            xml,
+            Path::new("/srv/isos/linux.iso")
+        ));
+        assert!(xml_has_readonly_media_path(
+            xml,
+            Path::new("/srv/disks/base-ro.qcow2")
+        ));
+        assert!(!xml_has_readonly_media_path(
+            xml,
+            Path::new("/srv/disks/writable.qcow2")
+        ));
+        assert!(!xml_has_readonly_media_path(
+            xml,
+            Path::new("/home/alice/secrets.txt")
+        ));
+    }
+
+    #[test]
+    fn persisted_acl_grants_round_trip() {
+        let mut grants = std::collections::HashMap::new();
+        grants.insert(
+            "vm-uuid-1".to_string(),
+            vec![GrantedAcl {
+                qemu_user: "libvirt-qemu".to_string(),
+                paths: vec![
+                    PathBuf::from("/srv/isos"),
+                    PathBuf::from("/srv/isos/ubuntu.iso"),
+                ],
+                summary: String::new(),
+            }],
+        );
+        let text = serialize_persisted_acl_grants(&grants);
+        let parsed = parse_persisted_acl_grants(&text);
+        assert_eq!(parsed, grants);
     }
 }

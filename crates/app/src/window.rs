@@ -17,7 +17,8 @@ use gtk4::{
 use tracing::{info, warn};
 use vmui_core::capabilities::{
     DEFAULT_STORAGE_DIR, GrantedAcl, check_qemu_acl_eligibility, detect_render_nodes,
-    extract_permission_denied_path, grant_qemu_file_read_acl, revoke_qemu_acl,
+    extract_permission_denied_path, grant_qemu_file_read_acl, load_persisted_acl_grants,
+    revoke_qemu_acl, save_persisted_acl_grants, xml_has_readonly_media_path,
 };
 use vmui_core::settings::{
     AppSettings, detect_repo_dir, load_clipboard_enabled_uuids, load_settings,
@@ -141,7 +142,7 @@ pub fn build_main_window(
         loaded_edit_uuid: None,
         loaded_snap_uuid: None,
         connection_error: None,
-        granted_acls: HashMap::new(),
+        granted_acls: load_persisted_acl_grants(),
         clipboard_enabled_vms: load_clipboard_enabled_uuids(),
     }));
 
@@ -1051,12 +1052,14 @@ pub fn build_main_window(
                 match rx.recv().await {
                     Ok(Ok(granted_opt)) => {
                         if let Some((uuid, grant)) = granted_opt {
-                            st_done
-                                .borrow_mut()
-                                .granted_acls
-                                .entry(uuid)
-                                .or_default()
-                                .push(grant);
+                            let snapshot = {
+                                let mut s = st_done.borrow_mut();
+                                s.granted_acls.entry(uuid).or_default().push(grant);
+                                s.granted_acls.clone()
+                            };
+                            std::thread::spawn(move || {
+                                let _ = save_persisted_acl_grants(&snapshot);
+                            });
                         }
                         *pending.borrow_mut() = None;
                         if let Some(btn) = b_fix.upgrade() {
@@ -1137,7 +1140,15 @@ pub fn build_main_window(
                                 };
                                 Some((msg, Some(fix)))
                             } else if extract_permission_denied_path(&msg).is_some() {
-                                Some(classify_permission_denied_recovery(&uuid, &msg))
+                                let xml_opt = backend
+                                    .get_vm_xml(&uuid, true)
+                                    .or_else(|_| backend.get_vm_xml(&uuid, false))
+                                    .ok();
+                                Some(classify_permission_denied_recovery(
+                                    &uuid,
+                                    xml_opt.as_deref(),
+                                    &msg,
+                                ))
                             } else {
                                 Some((msg, None))
                             }
@@ -1273,13 +1284,15 @@ pub fn build_main_window(
             confirm_delete_vm(&win, &vm, move |opts| {
                 let backend = Arc::clone(&backend);
                 let uuid = vm_uuid.clone();
-                let (grants_to_revoke, updated_clip_prefs) = {
+                let (grants_to_revoke, updated_acl_grants, updated_clip_prefs) = {
                     let mut s = st_del.borrow_mut();
                     let removed_clip = s.clipboard_enabled_vms.remove(&uuid);
                     let clip_snapshot = removed_clip.then(|| s.clipboard_enabled_vms.clone());
-                    let removed = s.granted_acls.remove(&uuid).unwrap_or_default();
+                    let removed = s.granted_acls.remove(&uuid);
+                    let acl_snapshot = removed.as_ref().map(|_| s.granted_acls.clone());
                     // Keep any path still referenced by another VM's active grant.
                     let to_revoke: Vec<GrantedAcl> = removed
+                        .unwrap_or_default()
                         .into_iter()
                         .map(|mut g| {
                             g.paths.retain(|p| {
@@ -1291,7 +1304,7 @@ pub fn build_main_window(
                         })
                         .filter(|g| !g.paths.is_empty())
                         .collect();
-                    (to_revoke, clip_snapshot)
+                    (to_revoke, acl_snapshot, clip_snapshot)
                 };
                 let (tx, rx) = async_channel::bounded(1);
                 std::thread::spawn(move || {
@@ -1299,6 +1312,9 @@ pub fn build_main_window(
                     if res.is_ok() {
                         for grant in &grants_to_revoke {
                             revoke_qemu_acl(&grant.qemu_user, &grant.paths);
+                        }
+                        if let Some(acl_map) = updated_acl_grants {
+                            let _ = save_persisted_acl_grants(&acl_map);
                         }
                         if let Some(clip_set) = updated_clip_prefs {
                             let _ = save_clipboard_enabled_uuids(&clip_set);
@@ -1337,6 +1353,7 @@ pub fn build_main_window(
             let sw_sel = Rc::clone(&sw);
             let err_sel = Rc::clone(&err_cb);
             let rec_sel = Rc::clone(&rec_cb);
+            let backend_after = Arc::clone(&backend);
             crate::create_wizard::open_create_vm_wizard(
                 &win,
                 backend,
@@ -1346,13 +1363,32 @@ pub fn build_main_window(
                     if let Some(err) = start_error {
                         let base_msg = format!("VM created, but failed to start: {err}");
                         if extract_permission_denied_path(&err).is_some() {
-                            let (msg, fix) =
-                                classify_permission_denied_recovery(&new_uuid, &base_msg);
-                            if let Some(fix) = fix {
-                                rec_sel(msg, fix);
-                            } else {
-                                err_sel(msg);
-                            }
+                            let (tx, rx) = async_channel::bounded(1);
+                            let b = Arc::clone(&backend_after);
+                            let u = new_uuid.clone();
+                            let msg_bg = base_msg.clone();
+                            std::thread::spawn(move || {
+                                let xml_opt = b
+                                    .get_vm_xml(&u, true)
+                                    .or_else(|_| b.get_vm_xml(&u, false))
+                                    .ok();
+                                let _ = tx.send_blocking(classify_permission_denied_recovery(
+                                    &u,
+                                    xml_opt.as_deref(),
+                                    &msg_bg,
+                                ));
+                            });
+                            let rec_bg = Rc::clone(&rec_sel);
+                            let err_bg = Rc::clone(&err_sel);
+                            glib::spawn_future_local(async move {
+                                if let Ok((msg, fix)) = rx.recv().await {
+                                    if let Some(fix) = fix {
+                                        rec_bg(msg, fix);
+                                    } else {
+                                        err_bg(msg);
+                                    }
+                                }
+                            });
                         } else {
                             err_sel(base_msg);
                         }
@@ -1665,11 +1701,22 @@ pub fn build_main_window(
 
 fn classify_permission_denied_recovery(
     uuid: &str,
+    vm_xml: Option<&str>,
     err_msg: &str,
 ) -> (String, Option<PendingBannerFix>) {
     let Some(file_path) = extract_permission_denied_path(err_msg) else {
         return (err_msg.to_string(), None);
     };
+    let is_declared_readonly_media =
+        vm_xml.is_some_and(|xml| xml_has_readonly_media_path(xml, &file_path));
+    if !is_declared_readonly_media {
+        let banner = format!(
+            "{err_msg}\nVKing only offers one-click read ACL grants for read-only media \
+             (<disk device='cdrom'> or <readonly/>) explicitly listed in the VM's XML.\n\
+             Move the file into {DEFAULT_STORAGE_DIR}/ if QEMU should access it."
+        );
+        return (banner, None);
+    }
     match check_qemu_acl_eligibility(&file_path) {
         Ok((qemu_user, _)) => {
             let fname = file_path
