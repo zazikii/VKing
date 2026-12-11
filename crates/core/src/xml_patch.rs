@@ -782,8 +782,10 @@ pub fn patch_graphics_3d_gl(
         splices.push((model.range(), replacement));
     }
 
-    // 3. When disabling 3D, drop any stale warning note telling the user to disable 3D.
+    // 3. When disabling 3D, remove incompatible Venus `<qemu:override>` entries on `video0`
+    //    (2D `virtio-vga` does not accept the `venus` property) and drop stale 3D warning notes.
     if !enable_gl_3d {
+        collect_venus_override_removals(xml, &doc, &mut splices);
         for node in doc.descendants().filter(|n| n.is_element()) {
             if node.tag_name().name() == "fallback-note"
                 && node
@@ -796,6 +798,71 @@ pub fn patch_graphics_3d_gl(
     }
 
     Ok(apply_splices(xml, splices))
+}
+
+/// If a domain has 3D acceleration disabled (`accel3d` off) yet still carries a leftover
+/// `<qemu:override>` setting `venus` on `video0`, surgically remove that incompatible
+/// override (and stale 3D warning notes) and return `Ok(Some(patched_xml))`.
+pub fn strip_incompatible_venus_override(xml: &str) -> CoreResult<Option<String>> {
+    let cfg = parse_vm_config("", xml)?;
+    if cfg.video_accel3d || cfg.graphics_gl {
+        return Ok(None);
+    }
+    let doc =
+        roxmltree::Document::parse(xml).map_err(|e| CoreError::Xml(format!("invalid XML: {e}")))?;
+    let mut splices: Vec<(Range<usize>, String)> = Vec::new();
+    collect_venus_override_removals(xml, &doc, &mut splices);
+    if splices.is_empty() {
+        return Ok(None);
+    }
+    for node in doc.descendants().filter(|n| n.is_element()) {
+        if node.tag_name().name() == "fallback-note"
+            && node
+                .text()
+                .is_some_and(|t| t.contains("disable 3D Acceleration"))
+        {
+            splices.push((expand_line_range(xml, node.range()), String::new()));
+        }
+    }
+    Ok(Some(apply_splices(xml, splices)))
+}
+
+fn collect_venus_override_removals(
+    xml: &str,
+    doc: &roxmltree::Document<'_>,
+    splices: &mut Vec<(Range<usize>, String)>,
+) {
+    for ov in doc
+        .root_element()
+        .children()
+        .filter(|n| n.is_element() && n.tag_name().name() == "override")
+    {
+        let devs: Vec<roxmltree::Node<'_, '_>> = ov
+            .children()
+            .filter(|c| c.is_element() && c.tag_name().name() == "device")
+            .collect();
+        let venus_devs: Vec<roxmltree::Node<'_, '_>> = devs
+            .iter()
+            .copied()
+            .filter(|d| {
+                d.descendants().any(|p| {
+                    p.is_element()
+                        && p.tag_name().name() == "property"
+                        && p.attribute("name") == Some("venus")
+                })
+            })
+            .collect();
+        if venus_devs.is_empty() {
+            continue;
+        }
+        if venus_devs.len() == devs.len() {
+            splices.push((expand_line_range(xml, ov.range()), String::new()));
+        } else {
+            for dev in venus_devs {
+                splices.push((expand_line_range(xml, dev.range()), String::new()));
+            }
+        }
+    }
 }
 
 /// Remove a `<filesystem>` matching `target_tag`.
@@ -992,7 +1059,7 @@ mod tests {
 
     #[test]
     fn surgical_graphics_3d_toggle_preserves_pci_and_comments() {
-        let base = r#"<domain type='kvm'>
+        let base = r#"<domain type='kvm' xmlns:qemu='http://libvirt.org/schemas/domain/qemu/1.0'>
   <!-- keep me -->
   <name>test-gpu</name>
   <memory unit='MiB'>4096</memory>
@@ -1009,6 +1076,14 @@ mod tests {
       <address type='pci' domain='0x0000' bus='0x00' slot='0x01' function='0x0'/>
     </video>
   </devices>
+  <qemu:override>
+    <qemu:device alias='video0'>
+      <qemu:frontend>
+        <qemu:property name='venus' type='bool' value='true'/>
+        <qemu:property name='hostmem' type='unsigned' value='2147483648'/>
+      </qemu:frontend>
+    </qemu:device>
+  </qemu:override>
 </domain>
 "#;
         let off = patch_graphics_3d_gl(base, false, None).unwrap();
@@ -1021,10 +1096,25 @@ mod tests {
         assert!(!off.contains("blob='on'"));
         assert!(!off.contains("virtio-vga-gl"));
         assert!(!off.contains("accel3d='yes'"));
+        assert!(!off.contains("name='venus'"));
+        assert!(!off.contains("<qemu:override>"));
         let cfg_off = parse_vm_config("u", &off).unwrap();
         assert!(cfg_off.has_dbus_graphics);
         assert!(!cfg_off.graphics_gl);
         assert!(!cfg_off.video_accel3d);
+
+        // Verify standalone cleanup helper for existing 2D VMs with leftover Venus override.
+        let broken_2d_with_venus = base
+            .replace("<gl enable='yes' rendernode='/dev/dri/renderD128'/>", "")
+            .replace("device='virtio-vga-gl' ", "")
+            .replace(" blob='on'", "")
+            .replace("<acceleration accel3d='yes'/>", "");
+        let healed = strip_incompatible_venus_override(&broken_2d_with_venus)
+            .unwrap()
+            .expect("should heal leftover venus override on 2D VM");
+        validate_xml_syntax(&healed).expect("valid healed XML");
+        assert!(!healed.contains("name='venus'"));
+        assert!(healed.contains("<!-- keep me -->"));
 
         let on = patch_graphics_3d_gl(&off, true, Some("/dev/dri/renderD129")).unwrap();
         validate_xml_syntax(&on).expect("valid XML after turning 3D back on");

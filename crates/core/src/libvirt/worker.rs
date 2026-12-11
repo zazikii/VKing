@@ -910,11 +910,22 @@ fn ensure_storage_pool(conn: &Connect, pool_dir: &Path) -> CoreResult<StoragePoo
 
 fn prepare_domain_for_start(conn: &Connect, dom: &Domain) {
     let xml = dom
-        .xml_desc(sys::VIR_DOMAIN_XML_INACTIVE)
+        .xml_desc(sys::VIR_DOMAIN_XML_INACTIVE | sys::VIR_DOMAIN_XML_SECURE)
+        .or_else(|_| dom.xml_desc(sys::VIR_DOMAIN_XML_INACTIVE))
         .or_else(|_| dom.xml_desc(0));
-    let Ok(xml) = xml else {
+    let Ok(mut xml) = xml else {
         return;
     };
+
+    // Auto-heal leftover Venus `<qemu:override>` on a 2D VM (e.g. after switching off 3D),
+    // since 2D `virtio-vga` rejects `venus=true`.
+    if let Ok(Some(healed)) = crate::xml_patch::strip_incompatible_venus_override(&xml)
+        && conn.define_domain_xml_flags(&healed, 0).is_ok()
+    {
+        debug!("removed incompatible Venus <qemu:override> from 2D VM before start");
+        xml = healed;
+    }
+
     let Ok(doc) = roxmltree::Document::parse(&xml) else {
         return;
     };
