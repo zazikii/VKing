@@ -1,6 +1,6 @@
-# `vmui` Implementation Plan
+# `VKing` Implementation Plan
 
-Working name: `vmui` (stored in a single constant `vmui_core::APP_NAME`).
+Application name: `VKing` (stored in a single constant `vmui_core::APP_NAME`, binary `vking`, icon `crates/app/assets/vking-logo.svg`).
 
 ## Key Technical Choices
 
@@ -9,7 +9,7 @@ Working name: `vmui` (stored in a single constant `vmui_core::APP_NAME`).
 - **Audio playback:** `cpal` (`0.18`, Apache-2.0) driven by QEMU D-Bus `org.qemu.Display1.Audio` output listener, keeping audio decoding/buffering off the GTK main thread.
 - **Surgical XML editing:** Span-based byte-range patching using `roxmltree` (`0.21`) so editing CPU, RAM, disks, network, USB devices, virtiofs shared folders, or boot order splices only the affected XML spans and leaves all untouched XML (comments, namespaces, `<qemu:override>`, `virt-manager` metadata) byte-for-byte identical. Raw XML edits validate via `virDomainDefineXMLFlags(..., VIR_DOMAIN_DEFINE_VALIDATE)` before saving.
 - **Libvirt threading & stats:**
-  - Dedicated libvirt event-loop thread (`virEventRegisterDefaultImpl` / `virEventRunDefaultImpl` + `virConnectDomainEventRegisterAny` via `virt-sys`) pushes lifecycle events immediately to the UI.
+  - Dedicated isolated `poll(2)` libvirt event-loop thread (`virEventRegisterImpl` + `virConnectDomainEventRegisterAny` via `virt-sys`, avoiding GLib default `GMainContext` contention with GTK4) pushes lifecycle events immediately to the UI and joins cleanly on shutdown.
   - Dedicated libvirt worker thread executes all commands and the 1 Hz bulk `virConnectGetAllDomainStats` call (paused automatically whenever the VM list window is hidden/minimized).
   - UI thread never calls libvirt directly.
 - **Release key:** `Right Ctrl` (clearly displayed in the VM screen HUD bar) releases keyboard/mouse capture and focus cleanly without colliding with Hyprland (`Super`) or German `AltGr`.

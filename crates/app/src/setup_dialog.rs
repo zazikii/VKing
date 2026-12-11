@@ -14,16 +14,17 @@ use vmui_core::{APP_NAME, Backend, SetupSeverity};
 use crate::theme::bind_reduced_motion;
 
 fn first_start_marker_path() -> Option<PathBuf> {
+    let dir_name = APP_NAME.to_ascii_lowercase();
     if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME")
         && !xdg.is_empty()
     {
-        return Some(PathBuf::from(xdg).join(APP_NAME).join("setup-checked"));
+        return Some(PathBuf::from(xdg).join(dir_name).join("setup-checked"));
     }
     let home = std::env::var("HOME").ok()?;
     Some(
         PathBuf::from(home)
             .join(".config")
-            .join(APP_NAME)
+            .join(dir_name)
             .join("setup-checked"),
     )
 }

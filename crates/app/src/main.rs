@@ -3,6 +3,7 @@
 mod create_wizard;
 mod dialogs;
 mod edit_vm;
+mod logo;
 mod setup_dialog;
 mod snapshots;
 mod theme;
@@ -15,29 +16,40 @@ use gtk4::Application;
 use gtk4::prelude::*;
 use vmui_core::{APP_ID, APP_NAME, DEFAULT_LIBVIRT_URI};
 
-fn parse_uri_arg() -> String {
+struct CliOptions {
+    uri: String,
+    bench_startup: bool,
+}
+
+fn parse_cli() -> CliOptions {
+    let mut uri = DEFAULT_LIBVIRT_URI.to_string();
+    let mut bench_startup = false;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--uri" => {
                 if let Some(val) = args.next() {
-                    return val;
+                    uri = val;
                 }
+            }
+            "--bench-startup" => {
+                bench_startup = true;
             }
             "-h" | "--help" => {
                 println!(
                     "{APP_NAME} — fast native KVM/QEMU virtual machine manager\n\n\
                      USAGE:\n  {APP_NAME} [OPTIONS]\n\n\
                      OPTIONS:\n  \
-                       --uri <URI>   Libvirt connection URI (default: {DEFAULT_LIBVIRT_URI})\n  \
-                       -h, --help    Show help"
+                       --uri <URI>        Libvirt connection URI (default: {DEFAULT_LIBVIRT_URI})\n  \
+                       --bench-startup    Measure startup-to-usable-VM-list time and RSS, then exit\n  \
+                       -h, --help         Show help"
                 );
                 std::process::exit(0);
             }
             _ => {}
         }
     }
-    DEFAULT_LIBVIRT_URI.to_string()
+    CliOptions { uri, bench_startup }
 }
 
 fn main() {
@@ -59,17 +71,21 @@ fn main() {
         std::process::exit(1);
     }
 
-    let uri = parse_uri_arg();
+    let opts = parse_cli();
     let app = Application::builder().application_id(APP_ID).build();
 
     app.connect_startup(|_| {
         theme::apply_zaziki_theme();
     });
 
+    let uri = opts.uri;
+    let bench_startup = opts.bench_startup;
     app.connect_activate(move |app| {
-        let win = window::build_main_window(app, uri.clone(), startup_at);
+        let win = window::build_main_window(app, uri.clone(), startup_at, bench_startup);
         win.present();
     });
 
     app.run_with_args::<&str>(&[]);
+    drop(app);
+    vmui_core::libvirt::events::shutdown_event_loop();
 }

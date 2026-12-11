@@ -9,14 +9,14 @@ pub mod setup_check;
 pub mod vm_builder;
 pub mod xml_patch;
 
-/// Working application name kept in a single constant so renaming touches one place.
-pub const APP_NAME: &str = "vmui";
+/// Application name kept in a single constant so renaming touches one place.
+pub const APP_NAME: &str = "VKing";
 
 /// Reverse-DNS application identifier used by GTK/Wayland desktop integration.
-pub const APP_ID: &str = "dev.zaziki.vmui";
+pub const APP_ID: &str = "dev.zaziki.vking";
 
 /// Required prefix for any automated test VM created on real KVM (`qemu:///system`).
-pub const TEST_VM_PREFIX: &str = "vmui-test-";
+pub const TEST_VM_PREFIX: &str = "vking-test-";
 
 /// Default local KVM/QEMU libvirt URI.
 pub const DEFAULT_LIBVIRT_URI: &str = "qemu:///system";

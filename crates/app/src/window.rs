@@ -13,7 +13,7 @@ use gtk4::{
     ListBox, Orientation, Paned, ScrolledWindow, SearchEntry, SelectionMode, Stack,
     StackTransitionType, gdk, glib,
 };
-use tracing::info;
+use tracing::{info, warn};
 use vmui_core::{
     APP_NAME, Backend, BackendEvent, LibvirtBackend, VmState, VmStats, VmSummary, format_mib,
     format_rate,
@@ -72,7 +72,12 @@ struct DetailWidgets {
     notes_box: GtkBox,
 }
 
-pub fn build_main_window(app: &Application, uri: String, startup_at: Instant) -> ApplicationWindow {
+pub fn build_main_window(
+    app: &Application,
+    uri: String,
+    startup_at: Instant,
+    bench_startup: bool,
+) -> ApplicationWindow {
     let window = ApplicationWindow::builder()
         .application(app)
         .title(APP_NAME)
@@ -105,6 +110,9 @@ pub fn build_main_window(app: &Application, uri: String, startup_at: Instant) ->
     // -------------------------------------------------------------------------
     let topbar = GtkBox::new(Orientation::Horizontal, 10);
     topbar.add_css_class("zaziki-topbar");
+
+    let brand_logo = crate::logo::logo_image(26);
+    topbar.append(&brand_logo);
 
     let brand = Label::new(Some(APP_NAME));
     brand.add_css_class("heading-xl");
@@ -203,8 +211,7 @@ pub fn build_main_window(app: &Application, uri: String, startup_at: Instant) ->
     empty_box.set_margin_start(20);
     empty_box.set_margin_end(20);
 
-    let empty_glyph = Image::from_icon_name("computer-symbolic");
-    empty_glyph.set_pixel_size(44);
+    let empty_glyph = crate::logo::logo_image(56);
     empty_glyph.add_css_class("empty-state-glyph");
     empty_box.append(&empty_glyph);
 
@@ -239,8 +246,7 @@ pub fn build_main_window(app: &Application, uri: String, startup_at: Instant) ->
     let no_sel = GtkBox::new(Orientation::Vertical, 8);
     no_sel.set_valign(Align::Center);
     no_sel.set_halign(Align::Center);
-    let no_sel_glyph = Image::from_icon_name("video-display-symbolic");
-    no_sel_glyph.set_pixel_size(40);
+    let no_sel_glyph = crate::logo::logo_image(52);
     no_sel_glyph.add_css_class("empty-state-glyph");
     no_sel.append(&no_sel_glyph);
     let no_sel_lbl = Label::new(Some("Select a virtual machine"));
@@ -445,7 +451,7 @@ pub fn build_main_window(app: &Application, uri: String, startup_at: Instant) ->
                 let connecting_uuid = st_ref.connecting_display_uuid.as_deref();
 
                 match &vm_opt {
-                    Some(vm) if vm.state.is_running() => {
+                    Some(vm) if vm.state.is_running() && !bench_startup => {
                         let already = active_uuid == Some(vm.uuid.as_str())
                             || connecting_uuid == Some(vm.uuid.as_str());
                         let disconnect =
@@ -727,11 +733,12 @@ pub fn build_main_window(app: &Application, uri: String, startup_at: Instant) ->
         Rc::new(move || {
             let Some(lb) = lb.upgrade() else { return };
             let Some(ss) = ss.upgrade() else { return };
-            {
+            let row_to_select = {
                 let mut st_mut = st.borrow_mut();
                 if st_mut.vms.is_empty() {
                     ss.set_visible_child_name("empty");
                     st_mut.selected_uuid = None;
+                    None
                 } else {
                     ss.set_visible_child_name("list");
                     let vms_clone = st_mut.vms.clone();
@@ -742,7 +749,7 @@ pub fn build_main_window(app: &Application, uri: String, startup_at: Instant) ->
                         ref mut row_order,
                         ..
                     } = *st_mut;
-                    sync_vm_list(
+                    let target = sync_vm_list(
                         &lb,
                         rows,
                         row_order,
@@ -750,10 +757,16 @@ pub fn build_main_window(app: &Application, uri: String, startup_at: Instant) ->
                         &stats_clone,
                         &filter_clone,
                     );
-                    if let Some(sel) = lb.selected_row() {
+                    if let Some(ref r) = target {
+                        st_mut.selected_uuid = Some(r.widget_name().to_string());
+                    } else if let Some(sel) = lb.selected_row() {
                         st_mut.selected_uuid = Some(sel.widget_name().to_string());
                     }
+                    target
                 }
+            };
+            if let Some(row) = row_to_select {
+                lb.select_row(Some(&row));
             }
             ref_det();
         })
@@ -766,7 +779,9 @@ pub fn build_main_window(app: &Application, uri: String, startup_at: Instant) ->
         list_box.connect_row_selected(move |_, row| {
             let next_uuid = row.map(|r| r.widget_name().to_string());
             let changed = {
-                let mut st_mut = st.borrow_mut();
+                let Ok(mut st_mut) = st.try_borrow_mut() else {
+                    return;
+                };
                 if st_mut.selected_uuid != next_uuid {
                     st_mut.selected_uuid = next_uuid;
                     true
@@ -1020,6 +1035,21 @@ pub fn build_main_window(app: &Application, uri: String, startup_at: Instant) ->
         });
     }
 
+    // Tear down active display and libvirt worker cleanly when window closes.
+    {
+        let st_close = Rc::clone(&state);
+        window.connect_close_request(move |_| {
+            let mut s = st_close.borrow_mut();
+            if let Some((_, disp)) = s.active_display.take() {
+                disp.disconnect();
+            }
+            if let Some(b) = s.backend.take() {
+                b.set_stats_visible(false);
+            }
+            glib::Propagation::Proceed
+        });
+    }
+
     // Global keyboard shortcuts
     let key_ctrl = EventControllerKey::new();
     {
@@ -1105,8 +1135,9 @@ pub fn build_main_window(app: &Application, uri: String, startup_at: Instant) ->
             p.set_text(&uri_label);
         }
 
-        // First-start Setup Check (only opens automatically on first run).
-        if crate::setup_dialog::is_first_start()
+        // First-start Setup Check (only opens automatically on first run; skipped in --bench-startup).
+        if !bench_startup
+            && crate::setup_dialog::is_first_start()
             && let Some(win) = win_weak.upgrade()
         {
             crate::setup_dialog::open_setup_check_dialog(&win, Some(Arc::clone(&backend)), None);
@@ -1147,16 +1178,30 @@ pub fn build_main_window(app: &Application, uri: String, startup_at: Instant) ->
         let mut logged_startup = false;
         let events = backend.events();
         while let Ok(ev) = events.recv().await {
+            let ui_start = Instant::now();
             match ev {
                 BackendEvent::DomainListUpdated(vms) => {
+                    let count = vms.len();
                     st_async.borrow_mut().vms = vms;
                     ref_sb();
                     if !logged_startup {
                         logged_startup = true;
+                        let elapsed_ms = startup_at.elapsed().as_secs_f64() * 1000.0;
+                        let rss_mb = current_rss_mb();
                         info!(
-                            "startup to usable VM list: {} ms",
-                            startup_at.elapsed().as_millis()
+                            "startup to usable VM list: {elapsed_ms:.1} ms ({count} VMs, RSS {rss_mb:.1} MB)"
                         );
+                        if bench_startup {
+                            println!(
+                                "BENCH startup_ms={elapsed_ms:.1} rss_mb={rss_mb:.1} vms={count}"
+                            );
+                            if let Some(win) = win_weak.upgrade() {
+                                glib::idle_add_local_once(move || {
+                                    win.close();
+                                });
+                            }
+                            break;
+                        }
                     }
                 }
                 BackendEvent::StatsUpdated(map) => {
@@ -1166,10 +1211,45 @@ pub fn build_main_window(app: &Application, uri: String, startup_at: Instant) ->
                 BackendEvent::DomainLifecycle { .. } => {}
                 BackendEvent::BackendError(msg) => err_async(msg),
             }
+            let ui_ms = ui_start.elapsed().as_secs_f64() * 1000.0;
+            if ui_ms > 8.0 {
+                warn!("UI thread event handler took {ui_ms:.2} ms (> 8 ms target)");
+            }
         }
     });
 
     window
+}
+
+fn current_rss_mb() -> f64 {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
+            for line in status.lines() {
+                if let Some(rest) = line.strip_prefix("VmRSS:")
+                    && let Some(kib_str) = rest.split_whitespace().next()
+                    && let Ok(kib) = kib_str.parse::<f64>()
+                {
+                    return kib / 1024.0;
+                }
+            }
+        }
+        0.0
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
+        // SAFETY: `getrusage(RUSAGE_SELF, ...)` writes into valid `usage` memory.
+        if unsafe { libc::getrusage(libc::RUSAGE_SELF, &raw mut usage) } == 0 {
+            // On macOS, `ru_maxrss` is reported in bytes.
+            return usage.ru_maxrss as f64 / (1024.0 * 1024.0);
+        }
+        0.0
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        0.0
+    }
 }
 
 fn clear_box(container: &GtkBox) {

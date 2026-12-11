@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <defs>
+    <linearGradient id="vking-bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#171a21"/>
+      <stop offset="100%" stop-color="#090a0d"/>
+    </linearGradient>
+    <linearGradient id="vking-steel" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#f4f6fa"/>
+      <stop offset="100%" stop-color="#c3cbd9"/>
+    </linearGradient>
+    <linearGradient id="vking-horn" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#e5e9f2"/>
+      <stop offset="100%" stop-color="#8d96a8"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Minimal dark Zaziki shield badge -->
+  <rect x="6" y="6" width="116" height="116" rx="26" fill="url(#vking-bg)" stroke="#2c3240" stroke-width="3"/>
+
+  <!-- Swept Viking horns with clean negative space around the crown -->
+  <path d="M 27 62 C 16 47 19 26 35 19 C 29 31 32 43 40 50 L 33 62 Z" fill="url(#vking-horn)"/>
+  <path d="M 101 62 C 112 47 109 26 93 19 C 99 31 96 43 88 50 L 95 62 Z" fill="url(#vking-horn)"/>
+
+  <!-- Three-peak minimalist Viking crown crest -->
+  <path d="M 43 52 L 49 34 L 58 44 L 64 25 L 70 44 L 79 34 L 85 52 Z" fill="url(#vking-steel)"/>
+
+  <!-- Sharp geometric "V" visor / shield core -->
+  <path d="M 37 59 L 52 59 L 64 88 L 76 59 L 91 59 L 69.5 107 L 58.5 107 Z" fill="url(#vking-steel)"/>
+
+  <!-- Muted Zaziki sage diamond core -->
+  <polygon points="64,61 70,69.5 64,78 58,69.5" fill="#4ead7b"/>
+</svg>

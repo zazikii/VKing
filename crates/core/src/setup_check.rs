@@ -94,8 +94,10 @@ pub fn run_setup_checks(
             id: "permissions",
             title: "User permissions (libvirt group)",
             severity: SetupSeverity::Error,
-            detail: "Your user needs membership in the 'libvirt' group (never run vmui as root)."
-                .into(),
+            detail: format!(
+                "Your user needs membership in the 'libvirt' group (never run {} as root).",
+                crate::APP_NAME
+            ),
             fix_command: Some("sudo usermod -aG libvirt \"$USER\" && newgrp libvirt".into()),
         });
     }

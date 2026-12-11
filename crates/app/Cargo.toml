@@ -7,7 +7,7 @@ license.workspace = true
 description = "Native GTK4 VM manager desktop UI for KVM/QEMU"
 
 [[bin]]
-name = "vmui"
+name = "vking"
 path = "src/main.rs"
 
 [dependencies]

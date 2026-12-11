@@ -6,8 +6,9 @@
 
 set -euo pipefail
 
-# Working application name kept in one constant.
-readonly APP_NAME="vmui"
+# Application display name and binary name kept in one place.
+readonly APP_NAME="VKing"
+readonly BIN_NAME="vking"
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 INSTALL_DIR="${HOME}/.local/bin"
@@ -235,18 +236,27 @@ setup_system() {
 install_desktop_entry() {
     local bin_path="$1"
     local app_dir="${HOME}/.local/share/applications"
-    mkdir -p "${app_dir}"
-    cat > "${app_dir}/${APP_NAME}.desktop" <<EOF
+    local icon_dir="${HOME}/.local/share/icons/hicolor/scalable/apps"
+    mkdir -p "${app_dir}" "${icon_dir}"
+
+    local icon_src="${SCRIPT_DIR}/crates/app/assets/vking-logo.svg"
+    if [[ -f "${icon_src}" ]]; then
+        install -Dm644 "${icon_src}" "${icon_dir}/${BIN_NAME}.svg"
+        log "Installed icon: ${icon_dir}/${BIN_NAME}.svg"
+    fi
+
+    cat > "${app_dir}/${BIN_NAME}.desktop" <<EOF
 [Desktop Entry]
 Type=Application
 Name=${APP_NAME}
 Comment=Fast native KVM/QEMU virtual machine manager
 Exec=${bin_path}
+Icon=${BIN_NAME}
 Terminal=false
 Categories=System;Emulator;
 StartupNotify=true
 EOF
-    log "Installed desktop entry: ${app_dir}/${APP_NAME}.desktop"
+    log "Installed desktop entry: ${app_dir}/${BIN_NAME}.desktop"
 }
 
 build_and_install() {
@@ -259,21 +269,21 @@ build_and_install() {
             cargo fmt --all -- --check
             cargo clippy --workspace --all-targets -- -D warnings
             cargo test --workspace
-            cargo build --release
+            cargo build --release --bin "${BIN_NAME}"
         )
 
-        local src_bin="${SCRIPT_DIR}/target/release/${APP_NAME}"
+        local src_bin="${SCRIPT_DIR}/target/release/${BIN_NAME}"
         if [[ ! -x "${src_bin}" ]]; then
             err "Expected built binary at ${src_bin}, but it was not found."
             exit 1
         fi
 
-        install -Dm755 "${src_bin}" "${INSTALL_DIR}/${APP_NAME}"
-        install_desktop_entry "${INSTALL_DIR}/${APP_NAME}"
-        INSTALLED_BIN="${INSTALL_DIR}/${APP_NAME}"
+        install -Dm755 "${src_bin}" "${INSTALL_DIR}/${BIN_NAME}"
+        install_desktop_entry "${INSTALL_DIR}/${BIN_NAME}"
+        INSTALLED_BIN="${INSTALL_DIR}/${BIN_NAME}"
         INSTALLED_MODE="app"
     elif [[ -f "${SCRIPT_DIR}/step0-probe/Cargo.toml" ]]; then
-        log "Full workspace not created yet — building Step 0 display probe (${APP_NAME}-step0-probe)..."
+        log "Full workspace not created yet — building Step 0 display probe (${BIN_NAME}-step0-probe)..."
         (
             cd "${SCRIPT_DIR}/step0-probe"
             cargo fmt --all -- --check
@@ -281,9 +291,9 @@ build_and_install() {
             cargo build --release
         )
 
-        local src_bin="${SCRIPT_DIR}/step0-probe/target/release/${APP_NAME}-step0-probe"
-        install -Dm755 "${src_bin}" "${INSTALL_DIR}/${APP_NAME}-step0-probe"
-        INSTALLED_BIN="${INSTALL_DIR}/${APP_NAME}-step0-probe"
+        local src_bin="${SCRIPT_DIR}/step0-probe/target/release/vmui-step0-probe"
+        install -Dm755 "${src_bin}" "${INSTALL_DIR}/${BIN_NAME}-step0-probe"
+        INSTALLED_BIN="${INSTALL_DIR}/${BIN_NAME}-step0-probe"
         INSTALLED_MODE="step0"
     else
         err "Neither Cargo.toml nor step0-probe/Cargo.toml found in ${SCRIPT_DIR}."
