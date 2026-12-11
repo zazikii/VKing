@@ -20,6 +20,12 @@ pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Public repository URL displayed in Settings and About.
 pub const APP_REPO_URL: &str = "https://github.com/zazikii/VKing";
 
+/// Public GitHub Git clone/pull URL used by the updater (never modifies local `origin` URL).
+pub const APP_REPO_GIT_URL: &str = "https://github.com/zazikii/VKing.git";
+
+/// Default public branch tracked by the updater.
+pub const APP_REPO_BRANCH: &str = "main";
+
 /// Reverse-DNS application identifier used by GTK/Wayland desktop integration.
 pub const APP_ID: &str = "dev.zaziki.vking";
 

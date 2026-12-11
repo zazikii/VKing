@@ -121,6 +121,25 @@ pub fn default_install_dir() -> PathBuf {
     PathBuf::from(".local/bin")
 }
 
+/// Managed clone location used when the in-app updater clones from GitHub (`~/.local/share/vking/src`).
+pub fn default_managed_repo_dir() -> PathBuf {
+    if let Some(xdg) = std::env::var_os("XDG_DATA_HOME")
+        && !xdg.is_empty()
+    {
+        return PathBuf::from(xdg).join("vking").join("src");
+    }
+    if let Some(home) = std::env::var_os("HOME")
+        && !home.is_empty()
+    {
+        return PathBuf::from(home)
+            .join(".local")
+            .join("share")
+            .join("vking")
+            .join("src");
+    }
+    PathBuf::from(".local/share/vking/src")
+}
+
 /// Check whether `dir` looks like a valid VKing source checkout.
 pub fn is_valid_repo_dir(dir: &Path) -> bool {
     dir.join("Cargo.toml").is_file() && dir.join("update.sh").is_file()
@@ -139,6 +158,11 @@ pub fn detect_repo_dir(settings: &AppSettings) -> Option<PathBuf> {
         if is_valid_repo_dir(&p) {
             return Some(p);
         }
+    }
+
+    let managed = default_managed_repo_dir();
+    if is_valid_repo_dir(&managed) {
+        return Some(managed);
     }
 
     // Running directly from `<repo>/target/{debug,release}/vking`.

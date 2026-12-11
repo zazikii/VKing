@@ -12,9 +12,11 @@ use gtk4::{
     FileDialog, Label, Orientation, ScrolledWindow, SpinButton, Switch, TextView, Window, gdk,
     glib,
 };
-use vmui_core::settings::{AppSettings, detect_repo_dir, save_settings, settings_file_path};
+use vmui_core::settings::{
+    AppSettings, default_managed_repo_dir, detect_repo_dir, save_settings, settings_file_path,
+};
 use vmui_core::updater::{UpdateOutcome, UpdateStatus, check_for_updates, run_in_app_update};
-use vmui_core::{APP_NAME, APP_REPO_URL, APP_VERSION};
+use vmui_core::{APP_NAME, APP_REPO_BRANCH, APP_REPO_URL, APP_VERSION};
 
 use crate::theme::bind_reduced_motion;
 
@@ -117,13 +119,14 @@ pub fn open_settings_dialog(
 
     let update_detail_lbl = Label::new(Some(if let Some(ref repo) = detected_repo {
         format!(
-            "Source checkout detected at {}. Click \"Check for Updates\" or \"Update {APP_NAME}\".",
+            "Updates pull from {APP_REPO_URL} (branch: {APP_REPO_BRANCH}) using local checkout {}.",
             repo.display()
         )
     } else {
         format!(
-            "No local {APP_NAME} git checkout detected yet. Set the Source Repository path below \
-             to enable one-click updates, or click \"Check for Updates\" to check GitHub."
+            "Updates pull directly from {APP_REPO_URL} (branch: {APP_REPO_BRANCH}). \
+             Clicking \"Update {APP_NAME}\" will clone into {} automatically if no local checkout is set.",
+            default_managed_repo_dir().display()
         )
     }
     .as_str()));
@@ -525,13 +528,15 @@ pub fn open_settings_dialog(
         });
     }
 
-    // Wire Update VKing button (streams update.sh output live off the UI thread)
+    // Wire Update VKing button (pulls directly from public GitHub, auto-cloning if needed)
     {
         let collect = Rc::clone(&collect_settings);
         let running = Rc::clone(&update_running);
         let updated_bin = Rc::clone(&updated_binary);
         let on_done = Rc::clone(&on_update_finished);
+        let st_upd = Rc::clone(&settings_state);
         let force_c = force_check.clone();
+        let repo_e_w = repo_entry.downgrade();
         let update_w = update_now_btn.downgrade();
         let check_w = check_btn.downgrade();
         let restart_w = restart_btn.downgrade();
@@ -544,17 +549,7 @@ pub fn open_settings_dialog(
                 return;
             }
             let s = collect();
-            let Some(repo) = detect_repo_dir(&s) else {
-                if let Some(p) = pill_w.upgrade() {
-                    set_pill_state(&p, "Repo not set", "state-error");
-                }
-                if let Some(d) = detail_w.upgrade() {
-                    d.set_text(&format!(
-                        "Set the {APP_NAME} source repository checkout path below (must contain Cargo.toml and update.sh) before updating."
-                    ));
-                }
-                return;
-            };
+            let repo_opt = detect_repo_dir(&s).or_else(|| s.repo_dir.clone());
 
             running.set(true);
             let force = force_c.is_active();
@@ -575,8 +570,7 @@ pub fn open_settings_dialog(
             }
             if let Some(d) = detail_w.upgrade() {
                 d.set_text(&format!(
-                    "Running update.sh in {} (installing to {})...",
-                    repo.display(),
+                    "Updating {APP_NAME} from {APP_REPO_URL} ({APP_REPO_BRANCH}) into {}...",
                     install_dir.display()
                 ));
             }
@@ -590,15 +584,18 @@ pub fn open_settings_dialog(
             let (tx, rx) = async_channel::unbounded::<UpdateStreamMsg>();
             std::thread::spawn(move || {
                 let tx_line = tx.clone();
-                let outcome = run_in_app_update(&repo, &install_dir, force, move |line| {
-                    let _ = tx_line.send_blocking(UpdateStreamMsg::Line(line.to_string()));
-                });
+                let outcome =
+                    run_in_app_update(repo_opt.as_deref(), &install_dir, force, move |line| {
+                        let _ = tx_line.send_blocking(UpdateStreamMsg::Line(line.to_string()));
+                    });
                 let _ = tx.send_blocking(UpdateStreamMsg::Done(outcome));
             });
 
             let running_done = Rc::clone(&running);
             let updated_bin_done = Rc::clone(&updated_bin);
             let on_done_cb = Rc::clone(&on_done);
+            let st_done = Rc::clone(&st_upd);
+            let repo_e_done = repo_e_w.clone();
             let update_w = update_w.clone();
             let check_w = check_w.clone();
             let restart_w = restart_w.clone();
@@ -629,6 +626,12 @@ pub fn open_settings_dialog(
                             }
                             match res {
                                 Ok(outcome) => {
+                                    if let Some(re) = repo_e_done.upgrade()
+                                        && re.text().trim().is_empty()
+                                    {
+                                        re.set_text(&outcome.repo_dir.to_string_lossy());
+                                    }
+                                    st_done.borrow_mut().repo_dir = Some(outcome.repo_dir.clone());
                                     *updated_bin_done.borrow_mut() =
                                         Some(outcome.installed_binary.clone());
                                     if let Some(p) = pill_w.upgrade() {

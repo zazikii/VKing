@@ -110,10 +110,10 @@ cd VKing
 
 `setup.sh` never runs as root (using `sudo` only where required). It installs native dependencies and distro `rustup` (falling back to SHA-256-verified `rustup-init` if needed), enables libvirt (`systemd`, `OpenRC`, or `runit`), adds your user to `libvirt` and `kvm`, configures the `default` NAT network and `default` storage pool, opens narrow DHCP/DNS and NAT route rules on `virbr0` in **UFW** or **firewalld** if active (leaving `ip_forward` managed by libvirt), checks btrfs CoW on `/var/lib/libvirt/images` (asking before touching anything), and installs `~/.local/bin/vking` plus icon and desktop launcher.
 
-To update later, open **Settings → Updates** inside VKing (`Ctrl + ,`) for one-click update & restart, or run from a terminal:
+To update later, open **Settings → Updates** inside VKing (`Ctrl + ,`) to check and update directly from [github.com/zazikii/VKing](https://github.com/zazikii/VKing) (auto-cloning to `~/.local/share/vking/src` if needed), or run from a terminal:
 
 ```bash
-./update.sh           # fast git pull + release rebuild + atomic reinstall
+./update.sh           # fast pull from GitHub + release rebuild + atomic reinstall
 ./update.sh --system  # also re-run host, firewall and libvirt setup checks
 ./update.sh --check   # run fmt, clippy (-D warnings) and tests before install
 ```

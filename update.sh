@@ -1,15 +1,20 @@
 #!/usr/bin/env bash
-# Fast updater for VKing: pulls latest commits, rebuilds release binary,
-# and atomically reinstalls ~/.local/bin/vking + desktop icon/entry.
+# Fast updater for VKing: pulls latest commits from public GitHub
+# (https://github.com/zazikii/VKing.git, without changing your local origin URL),
+# rebuilds the release binary, and atomically reinstalls ~/.local/bin/vking + icon/desktop entry.
 
 set -euo pipefail
 
 readonly APP_NAME="VKing"
 readonly BIN_NAME="vking"
+readonly DEFAULT_REMOTE_URL="https://github.com/zazikii/VKing.git"
+readonly DEFAULT_BRANCH="main"
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 INSTALL_DIR="${HOME}/.local/bin"
 CONFIG_DIR="${XDG_CONFIG_HOME:-${HOME}/.config}/vking"
+REMOTE_URL="${DEFAULT_REMOTE_URL}"
+REMOTE_BRANCH="${DEFAULT_BRANCH}"
 RUN_SYSTEM=0
 RUN_CHECKS=0
 FORCE_REBUILD=0
@@ -31,6 +36,8 @@ OPTIONS:
   --check           Run cargo fmt, clippy (-D warnings), and tests before installing
   --force           Rebuild and reinstall even if git is already up to date
   --no-color        Disable ANSI color codes in output
+  --remote <URL>    Git remote URL or name to pull from (default: ${DEFAULT_REMOTE_URL})
+  --branch <NAME>   Branch to pull (default: ${DEFAULT_BRANCH})
   --prefix <DIR>    Install binary into DIR (default: ~/.local/bin)
   -h, --help        Show this help
 EOF
@@ -53,6 +60,16 @@ while [[ $# -gt 0 ]]; do
         --no-color)
             NO_COLOR_FLAG=1
             shift
+            ;;
+        --remote)
+            [[ $# -ge 2 ]] || { echo "error: --remote requires a URL or remote name" >&2; exit 2; }
+            REMOTE_URL="$2"
+            shift 2
+            ;;
+        --branch)
+            [[ $# -ge 2 ]] || { echo "error: --branch requires a branch name" >&2; exit 2; }
+            REMOTE_BRANCH="$2"
+            shift 2
             ;;
         --prefix)
             [[ $# -ge 2 ]] || { echo "error: --prefix requires a directory" >&2; exit 2; }
@@ -111,8 +128,8 @@ OLD_REV="$(git rev-parse --short HEAD 2>/dev/null || echo unknown)"
 OLD_FULL="$(git rev-parse HEAD 2>/dev/null || true)"
 OLD_VER="$(read_cargo_version)"
 
-log "Pulling latest ${APP_NAME} changes (currently v${OLD_VER}, ${OLD_REV})..."
-git pull --ff-only
+log "Pulling latest ${APP_NAME} from ${REMOTE_URL} (${REMOTE_BRANCH}) [currently v${OLD_VER}, ${OLD_REV}]..."
+git pull --ff-only -- "${REMOTE_URL}" "${REMOTE_BRANCH}"
 
 NEW_REV="$(git rev-parse --short HEAD 2>/dev/null || echo unknown)"
 NEW_FULL="$(git rev-parse HEAD 2>/dev/null || true)"

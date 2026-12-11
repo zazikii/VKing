@@ -1,7 +1,10 @@
-//! Version comparison, remote update checking, and safe in-app self-update runner.
+//! Version comparison, GitHub update checking, and safe in-app self-update runner.
 //!
-//! All subprocess calls pass explicit argument lists (never a shell command string) and
-//! verify ownership and canonical path containment before running `update.sh`.
+//! Always checks and updates directly from the public GitHub repository
+//! (`https://github.com/zazikii/VKing.git`, branch `main`) without altering any
+//! local git `origin` remote URL. All subprocess calls pass explicit argument lists
+//! (never a shell command string) and verify ownership and canonical path containment
+//! before running `update.sh`.
 
 use std::cmp::Ordering;
 use std::io::{BufRead, BufReader};
@@ -10,12 +13,13 @@ use std::process::{Command, Stdio};
 use std::sync::mpsc;
 
 use crate::capabilities::binary_exists;
-use crate::{APP_REPO_URL, APP_VERSION};
+use crate::settings::{default_managed_repo_dir, is_valid_repo_dir, repo_path_marker_file};
+use crate::{APP_REPO_BRANCH, APP_REPO_GIT_URL, APP_REPO_URL, APP_VERSION};
 
 const GITHUB_RAW_CARGO_TOML: &str =
     "https://raw.githubusercontent.com/zazikii/VKing/main/Cargo.toml";
 
-/// Result of checking for a newer VKing version or commits.
+/// Result of checking for a newer VKing version or commits on GitHub.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UpdateStatus {
     pub current_version: String,
@@ -33,6 +37,7 @@ pub struct UpdateStatus {
 /// Result returned when an in-app update finishes successfully.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UpdateOutcome {
+    pub repo_dir: PathBuf,
     pub installed_binary: PathBuf,
     pub new_version: String,
     pub new_rev: Option<String>,
@@ -78,16 +83,14 @@ pub fn compare_semver(a: &str, b: &str) -> Ordering {
     parse(a).cmp(&parse(b))
 }
 
-/// Check for available VKing updates (run on a worker thread, never on the GTK UI thread).
-///
-/// Prefers fetching from the configured local git checkout so both Gitea and GitHub remotes
-/// work seamlessly; falls back to reading `Cargo.toml` from GitHub when no checkout is set.
+/// Check for available VKing updates on public GitHub (`zazikii/VKing`, branch `main`).
+/// Run on a worker thread, never on the GTK UI thread.
 pub fn check_for_updates(repo_dir: Option<&Path>) -> Result<UpdateStatus, String> {
     if let Some(repo) = repo_dir
         && repo.join(".git").exists()
         && binary_exists("git")
     {
-        return check_via_git_checkout(repo);
+        return check_via_github_git_fetch(repo);
     }
     check_via_github_raw(repo_dir)
 }
@@ -110,9 +113,12 @@ fn git_output(repo: &Path, args: &[&str]) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
-fn check_via_git_checkout(repo: &Path) -> Result<UpdateStatus, String> {
-    // Fetch remote refs quietly without mutating the working tree.
-    let fetch_res = git_output(repo, &["fetch", "--quiet"]);
+/// Fetch `main` directly from public GitHub into `FETCH_HEAD` (leaving local `origin` untouched).
+fn check_via_github_git_fetch(repo: &Path) -> Result<UpdateStatus, String> {
+    let fetch_res = git_output(
+        repo,
+        &["fetch", "--quiet", "--", APP_REPO_GIT_URL, APP_REPO_BRANCH],
+    );
     let current_rev = git_output(repo, &["rev-parse", "--short", "HEAD"]).ok();
 
     let local_version = std::fs::read_to_string(repo.join("Cargo.toml"))
@@ -123,7 +129,6 @@ fn check_via_git_checkout(repo: &Path) -> Result<UpdateStatus, String> {
         .is_some_and(|v| compare_semver(v, APP_VERSION) == Ordering::Greater);
 
     if let Err(fetch_err) = fetch_res {
-        // If offline or remote unreachable, report local version mismatch if any, otherwise error.
         if local_rebuild_needed {
             return Ok(UpdateStatus {
                 current_version: APP_VERSION.to_string(),
@@ -133,36 +138,29 @@ fn check_via_git_checkout(repo: &Path) -> Result<UpdateStatus, String> {
                 commits_behind: 0,
                 update_available: true,
                 local_rebuild_needed: true,
-                source_label: format!("Local checkout ({}; remote fetch failed)", repo.display()),
+                source_label: format!("Local checkout ({}; GitHub fetch failed)", repo.display()),
                 summary_commits: Vec::new(),
                 repo_dir: Some(repo.to_path_buf()),
             });
         }
         return Err(format!(
-            "Could not fetch updates from git remote: {fetch_err}"
+            "Could not fetch updates from {APP_REPO_URL}: {fetch_err}"
         ));
     }
 
-    let upstream = git_output(
-        repo,
-        &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"],
-    )
-    .unwrap_or_else(|_| "origin/main".to_string());
-
-    let remote_rev = git_output(repo, &["rev-parse", "--short", &upstream]).ok();
-    let range = format!("HEAD..{upstream}");
-    let commits_behind = git_output(repo, &["rev-list", "--count", &range])
+    let remote_rev = git_output(repo, &["rev-parse", "--short", "FETCH_HEAD"]).ok();
+    let commits_behind = git_output(repo, &["rev-list", "--count", "HEAD..FETCH_HEAD"])
         .ok()
         .and_then(|s| s.parse::<u32>().ok())
         .unwrap_or(0);
 
-    let remote_version = git_output(repo, &["show", &format!("{upstream}:Cargo.toml")])
+    let remote_version = git_output(repo, &["show", "FETCH_HEAD:Cargo.toml"])
         .ok()
         .and_then(|toml| parse_workspace_version(&toml));
     let latest_version = remote_version.or(local_version);
 
     let summary_commits = if commits_behind > 0 {
-        git_output(repo, &["log", "--oneline", "-n", "10", &range])
+        git_output(repo, &["log", "--oneline", "-n", "10", "HEAD..FETCH_HEAD"])
             .map(|s| {
                 s.lines()
                     .map(str::trim)
@@ -189,7 +187,7 @@ fn check_via_git_checkout(repo: &Path) -> Result<UpdateStatus, String> {
         commits_behind,
         update_available,
         local_rebuild_needed,
-        source_label: format!("Git remote '{upstream}'"),
+        source_label: "GitHub (zazikii/VKing)".to_string(),
         summary_commits,
         repo_dir: Some(repo.to_path_buf()),
     })
@@ -198,8 +196,7 @@ fn check_via_git_checkout(repo: &Path) -> Result<UpdateStatus, String> {
 fn check_via_github_raw(repo_dir: Option<&Path>) -> Result<UpdateStatus, String> {
     if !binary_exists("curl") {
         return Err(format!(
-            "No local VKing git repository is configured and `curl` is not installed. \
-             Set the VKing source repository path in Settings or visit {APP_REPO_URL}."
+            "Cannot check GitHub without `git` or `curl`. Install `git` or visit {APP_REPO_URL}."
         ));
     }
     let out = Command::new("curl")
@@ -209,7 +206,7 @@ fn check_via_github_raw(repo_dir: Option<&Path>) -> Result<UpdateStatus, String>
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
         return Err(format!(
-            "Failed to check latest version from GitHub: {stderr}"
+            "Failed to check latest version from {APP_REPO_URL}: {stderr}"
         ));
     }
     let body = String::from_utf8_lossy(&out.stdout);
@@ -276,33 +273,18 @@ pub fn validate_update_script(repo_dir: &Path) -> Result<PathBuf, String> {
     Ok(canon_script)
 }
 
-/// Run `<repo_dir>/update.sh --no-color --prefix <install_dir>` off the UI thread, streaming
-/// stdout and stderr lines live to `on_line`.
-pub fn run_in_app_update(
-    repo_dir: &Path,
-    install_dir: &Path,
-    force: bool,
+/// Stream a child command's combined stdout/stderr lines live into `on_line`.
+fn run_streaming_command(
+    mut cmd: Command,
     mut on_line: impl FnMut(&str),
-) -> Result<UpdateOutcome, String> {
-    let script = validate_update_script(repo_dir)?;
-
-    let mut cmd = Command::new("bash");
-    cmd.arg(&script)
-        .arg("--no-color")
-        .arg("--prefix")
-        .arg(install_dir);
-    if force {
-        cmd.arg("--force");
-    }
-    cmd.env("NO_COLOR", "1")
-        .env("CARGO_TERM_COLOR", "never")
-        .stdin(Stdio::null())
+) -> Result<(bool, bool), String> {
+    cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
     let mut child = cmd
         .spawn()
-        .map_err(|e| format!("Failed to start update.sh: {e}"))?;
+        .map_err(|e| format!("Failed to start subprocess: {e}"))?;
 
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
@@ -343,18 +325,119 @@ pub fn run_in_app_update(
 
     let status = child
         .wait()
-        .map_err(|e| format!("Failed waiting for update.sh: {e}"))?;
-    if !status.success() {
-        return Err(format!("update.sh exited with {status}"));
+        .map_err(|e| format!("Failed waiting for subprocess: {e}"))?;
+    Ok((status.success(), setup_changed))
+}
+
+/// Ensure a local VKing checkout exists — cloning directly from public GitHub
+/// (`https://github.com/zazikii/VKing.git`) into `~/.local/share/vking/src` if needed.
+fn ensure_github_checkout(
+    repo_dir: Option<&Path>,
+    mut on_line: impl FnMut(&str),
+) -> Result<(PathBuf, bool), String> {
+    if let Some(dir) = repo_dir
+        && is_valid_repo_dir(dir)
+    {
+        return Ok((dir.to_path_buf(), false));
     }
 
-    let new_version = std::fs::read_to_string(repo_dir.join("Cargo.toml"))
+    if !binary_exists("git") {
+        return Err(format!(
+            "`git` is not installed. Install `git` to update VKing directly from {APP_REPO_URL}."
+        ));
+    }
+
+    let target = repo_dir
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(default_managed_repo_dir);
+
+    if is_valid_repo_dir(&target) {
+        return Ok((target, false));
+    }
+
+    if target.exists() {
+        let is_empty = std::fs::read_dir(&target)
+            .map(|mut d| d.next().is_none())
+            .unwrap_or(false);
+        if !is_empty {
+            return Err(format!(
+                "'{}' already exists and is not a VKing checkout. Pick an empty directory or an existing VKing clone in Settings.",
+                target.display()
+            ));
+        }
+    } else if let Some(parent) = target.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("Failed to create {}: {e}", parent.display()))?;
+    }
+
+    on_line(&format!(
+        "[VKing] Cloning {APP_REPO_GIT_URL} ({APP_REPO_BRANCH}) into {}...",
+        target.display()
+    ));
+
+    let mut clone_cmd = Command::new("git");
+    clone_cmd
+        .args([
+            "clone",
+            "--branch",
+            APP_REPO_BRANCH,
+            "--single-branch",
+            "--",
+            APP_REPO_GIT_URL,
+        ])
+        .arg(&target);
+    let (ok, _) = run_streaming_command(clone_cmd, &mut on_line)?;
+    if !ok {
+        return Err(format!("git clone from {APP_REPO_GIT_URL} failed"));
+    }
+
+    let marker = repo_path_marker_file();
+    if let Some(parent) = marker.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(&marker, format!("{}\n", target.display()));
+
+    Ok((target, true))
+}
+
+/// Update VKing directly from public GitHub (`https://github.com/zazikii/VKing.git`, branch `main`),
+/// cloning automatically into `~/.local/share/vking/src` if no local checkout exists yet, then
+/// running `update.sh --no-color --prefix <install_dir>` off the UI thread.
+pub fn run_in_app_update(
+    repo_dir: Option<&Path>,
+    install_dir: &Path,
+    force: bool,
+    mut on_line: impl FnMut(&str),
+) -> Result<UpdateOutcome, String> {
+    let (active_repo, freshly_cloned) = ensure_github_checkout(repo_dir, &mut on_line)?;
+    let script = validate_update_script(&active_repo)?;
+
+    let mut cmd = Command::new("bash");
+    cmd.arg(&script)
+        .arg("--no-color")
+        .arg("--remote")
+        .arg(APP_REPO_GIT_URL)
+        .arg("--prefix")
+        .arg(install_dir);
+    if force || freshly_cloned {
+        cmd.arg("--force");
+    }
+    cmd.env("NO_COLOR", "1").env("CARGO_TERM_COLOR", "never");
+
+    let (ok, setup_changed) = run_streaming_command(cmd, on_line)?;
+    if !ok {
+        return Err("update.sh failed (see log above)".into());
+    }
+
+    let new_version = std::fs::read_to_string(active_repo.join("Cargo.toml"))
         .ok()
         .and_then(|t| parse_workspace_version(&t))
         .unwrap_or_else(|| APP_VERSION.to_string());
-    let new_rev = git_output(repo_dir, &["rev-parse", "--short", "HEAD"]).ok();
+    let new_rev = git_output(&active_repo, &["rev-parse", "--short", "HEAD"]).ok();
 
     Ok(UpdateOutcome {
+        repo_dir: active_repo,
         installed_binary: install_dir.join("vking"),
         new_version,
         new_rev,
