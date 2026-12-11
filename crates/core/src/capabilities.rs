@@ -336,6 +336,13 @@ pub fn extract_permission_denied_path(err_msg: &str) -> Option<PathBuf> {
 /// directories and read-only (`r--`) access on `file_path` so ISOs inside `$HOME` can boot
 /// without moving them or running as root.
 pub fn grant_qemu_file_read_acl(file_path: &Path) -> crate::CoreResult<String> {
+    grant_qemu_file_access(file_path, false)
+}
+
+/// Grant libvirt's QEMU user traverse-only (`--x`) POSIX ACLs on user-owned parent
+/// directories and read (`r--`) or read-write (`rw-`) access on `file_path`.
+/// Only modifies entries owned by the current user (`geteuid()`), never requiring root.
+pub fn grant_qemu_file_access(file_path: &Path, writable: bool) -> crate::CoreResult<String> {
     use std::os::unix::fs::MetadataExt;
     use std::process::Command;
 
@@ -371,17 +378,16 @@ pub fn grant_qemu_file_read_acl(file_path: &Path) -> crate::CoreResult<String> {
     }
     dirs_to_grant.reverse();
 
-    for dir in &dirs_to_grant {
+    if !dirs_to_grant.is_empty() {
         let out = Command::new("setfacl")
             .args(["-m", &format!("u:{qemu_user}:x")])
-            .arg(dir)
+            .args(&dirs_to_grant)
             .output()
             .map_err(|e| crate::CoreError::Other(format!("failed to run setfacl: {e}")))?;
         if !out.status.success() {
             let stderr = String::from_utf8_lossy(&out.stderr);
             return Err(crate::CoreError::Other(format!(
-                "setfacl on '{}' failed: {}",
-                dir.display(),
+                "setfacl on parent directories failed: {}",
                 stderr.trim()
             )));
         }
@@ -390,8 +396,9 @@ pub fn grant_qemu_file_read_acl(file_path: &Path) -> crate::CoreResult<String> {
     if let Ok(meta) = std::fs::metadata(file_path)
         && meta.uid() == my_uid
     {
+        let perms = if writable { "rw" } else { "r" };
         let out = Command::new("setfacl")
-            .args(["-m", &format!("u:{qemu_user}:r")])
+            .args(["-m", &format!("u:{qemu_user}:{perms}")])
             .arg(file_path)
             .output()
             .map_err(|e| crate::CoreError::Other(format!("failed to run setfacl: {e}")))?;
@@ -406,10 +413,64 @@ pub fn grant_qemu_file_read_acl(file_path: &Path) -> crate::CoreResult<String> {
     }
 
     Ok(format!(
-        "Granted '{qemu_user}' traverse/read ACL for {}",
+        "Granted '{qemu_user}' traverse/{} ACL for {}",
+        if writable { "read-write" } else { "read" },
         file_path.display()
     ))
 }
+
+/// Best-effort automatic ACL preparation for user-owned VM files (ISOs, disk images,
+/// and shared folders) before QEMU starts. Safe no-op on non-Linux or system-owned files.
+#[cfg(target_os = "linux")]
+pub fn ensure_qemu_path_accessible(path: &Path, writable: bool, is_dir: bool) {
+    use std::os::unix::fs::MetadataExt;
+    use std::process::Command;
+
+    if !path.exists() || !binary_exists("setfacl") {
+        return;
+    }
+    // SAFETY: `geteuid` is always safe to call.
+    let my_uid = unsafe { libc::geteuid() };
+
+    let target_owned_by_me = std::fs::metadata(path)
+        .map(|m| m.uid() == my_uid)
+        .unwrap_or(false);
+
+    let mut owned_ancestors: Vec<PathBuf> = Vec::new();
+    let mut cur = if is_dir { Some(path) } else { path.parent() };
+    while let Some(dir) = cur {
+        if dir == Path::new("/") {
+            break;
+        }
+        if let Ok(meta) = std::fs::metadata(dir)
+            && meta.uid() == my_uid
+        {
+            owned_ancestors.push(dir.to_path_buf());
+        }
+        cur = dir.parent();
+    }
+
+    // Nothing owned by our user (e.g. /var/lib/libvirt/images/...) -> let libvirt handle it.
+    if !target_owned_by_me && owned_ancestors.is_empty() {
+        return;
+    }
+
+    if is_dir {
+        let qemu_user = detect_qemu_user();
+        owned_ancestors.reverse();
+        if !owned_ancestors.is_empty() {
+            let _ = Command::new("setfacl")
+                .args(["-m", &format!("u:{qemu_user}:x")])
+                .args(&owned_ancestors)
+                .output();
+        }
+    } else {
+        let _ = grant_qemu_file_access(path, writable);
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn ensure_qemu_path_accessible(_path: &Path, _writable: bool, _is_dir: bool) {}
 
 #[cfg(test)]
 mod tests {

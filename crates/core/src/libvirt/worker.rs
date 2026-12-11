@@ -464,7 +464,7 @@ fn handle_command(conn: &Connect, cmd: WorkerCmd, event_tx: &Sender<BackendEvent
             let _ = reply.send(res);
         }
         WorkerCmd::StartVm { uuid, reply } => {
-            let res = lookup_domain(conn, &uuid).and_then(|d| d.create().map_err(CoreError::from));
+            let res = start_domain_impl(conn, &uuid);
             push_refresh_on_ok(conn, &res, event_tx);
             let _ = reply.send(res);
         }
@@ -908,6 +908,116 @@ fn ensure_storage_pool(conn: &Connect, pool_dir: &Path) -> CoreResult<StoragePoo
     Ok(pool)
 }
 
+fn prepare_domain_for_start(conn: &Connect, dom: &Domain) {
+    let xml = dom
+        .xml_desc(sys::VIR_DOMAIN_XML_INACTIVE)
+        .or_else(|_| dom.xml_desc(0));
+    let Ok(xml) = xml else {
+        return;
+    };
+    let Ok(doc) = roxmltree::Document::parse(&xml) else {
+        return;
+    };
+    let Some(devices) = doc
+        .root_element()
+        .children()
+        .find(|n| n.has_tag_name("devices"))
+    else {
+        return;
+    };
+
+    for child in devices.children().filter(|n| n.is_element()) {
+        match child.tag_name().name() {
+            // Auto-start inactive libvirt virtual networks (e.g. 'default') referenced by this VM.
+            "interface" if child.attribute("type") == Some("network") => {
+                if let Some(net_name) = child
+                    .children()
+                    .find(|n| n.has_tag_name("source"))
+                    .and_then(|s| s.attribute("network"))
+                    && let Ok(net) = conn.lookup_network_by_name(net_name)
+                    && !net.is_active().unwrap_or(true)
+                {
+                    if let Err(e) = net.create() {
+                        warn!(network = net_name, "failed to auto-start network: {e}");
+                    } else {
+                        debug!(network = net_name, "auto-started inactive libvirt network");
+                        let _ = net.set_autostart(true);
+                    }
+                }
+            }
+            // Auto-grant QEMU traverse/read ACLs on user-owned ISOs/disks (e.g. ~/Downloads/*.iso).
+            "disk" if child.attribute("type") == Some("file") => {
+                if let Some(file) = child
+                    .children()
+                    .find(|n| n.has_tag_name("source"))
+                    .and_then(|s| s.attribute("file"))
+                {
+                    let readonly = child.attribute("device") == Some("cdrom")
+                        || child.children().any(|c| c.has_tag_name("readonly"));
+                    crate::capabilities::ensure_qemu_path_accessible(
+                        Path::new(file),
+                        !readonly,
+                        false,
+                    );
+                }
+            }
+            // Auto-grant traverse ACL on parent directories of user-owned virtiofs shared folders.
+            "filesystem" => {
+                if let Some(dir) = child
+                    .children()
+                    .find(|n| n.has_tag_name("source"))
+                    .and_then(|s| s.attribute("dir"))
+                {
+                    crate::capabilities::ensure_qemu_path_accessible(Path::new(dir), false, true);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn start_domain_impl(conn: &Connect, uuid: &str) -> CoreResult<()> {
+    let dom = lookup_domain(conn, uuid)?;
+    prepare_domain_for_start(conn, &dom);
+
+    match dom.create() {
+        Ok(_) => Ok(()),
+        Err(first_err) => {
+            // If a backing file or secondary image still hit `Permission denied`, fix its ACL
+            // automatically when owned by the current user and retry once.
+            let msg = first_err.to_string();
+            if let Some(blocked_path) = crate::capabilities::extract_permission_denied_path(&msg) {
+                let readonly = msg.contains("\"read-only\":true");
+                if crate::capabilities::grant_qemu_file_access(&blocked_path, !readonly).is_ok() {
+                    debug!(
+                        path = %blocked_path.display(),
+                        "granted QEMU ACL after Permission denied; retrying domain start"
+                    );
+                    return dom.create().map(|_| ()).map_err(CoreError::from);
+                }
+            }
+            Err(CoreError::from(first_err))
+        }
+    }
+}
+
+fn pick_unique_volume_name(pool: &StoragePool, requested: &str) -> String {
+    if pool.lookup_storage_vol_by_name(requested).is_err() {
+        return requested.to_string();
+    }
+    let (stem, ext) = match requested.rsplit_once('.') {
+        Some((s, e)) if !s.is_empty() => (s, format!(".{e}")),
+        _ => (requested, String::new()),
+    };
+    for idx in 2..=999 {
+        let candidate = format!("{stem}-{idx}{ext}");
+        if pool.lookup_storage_vol_by_name(&candidate).is_err() {
+            return candidate;
+        }
+    }
+    requested.to_string()
+}
+
 fn create_qcow2_volume_impl(
     conn: &Connect,
     pool_dir: &Path,
@@ -915,6 +1025,7 @@ fn create_qcow2_volume_impl(
     size_gib: u64,
 ) -> CoreResult<PathBuf> {
     let pool = ensure_storage_pool(conn, pool_dir)?;
+    let unique_name = pick_unique_volume_name(&pool, filename);
 
     let capacity_bytes = size_gib.saturating_mul(1024 * 1024 * 1024);
     let vol_xml = format!(
@@ -928,7 +1039,7 @@ fn create_qcow2_volume_impl(
              <features><lazy_refcounts/></features>\n\
            </target>\n\
          </volume>",
-        xml_escape(filename),
+        xml_escape(&unique_name),
     );
 
     let vol = StorageVol::create_xml(&pool, &vol_xml, 0)?;

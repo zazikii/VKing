@@ -155,5 +155,14 @@ mod tests {
             vol_path,
             std::path::PathBuf::from("/var/lib/libvirt/images/vmui-test-disk.qcow2")
         );
+
+        // Creating a second volume with the same name must not collide or overwrite the first.
+        let second_path = backend
+            .create_qcow2_volume(pool_dir, "vmui-test-disk.qcow2", 20)
+            .expect("auto-pick unique volume filename");
+        assert_eq!(
+            second_path,
+            std::path::PathBuf::from("/var/lib/libvirt/images/vmui-test-disk-2.qcow2")
+        );
     }
 }

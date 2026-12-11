@@ -987,11 +987,12 @@ pub fn build_main_window(
         let st = Rc::clone(&state);
         let err_cb = Rc::clone(&show_error);
         let rec_cb = Rc::clone(&show_banner_recovery);
+        let sw_cb = Rc::clone(&switch_tab);
         let b_box = banner_box.downgrade();
         let b_fix = banner_fix_btn.downgrade();
         let pending = Rc::clone(&pending_banner_fix);
         Rc::new(
-            move |op: fn(&dyn Backend, &str) -> vmui_core::CoreResult<()>| {
+            move |op: fn(&dyn Backend, &str) -> vmui_core::CoreResult<()>, open_screen: bool| {
                 let (backend, uuid) = {
                     let s = st.borrow();
                     (s.backend.clone(), s.selected_uuid.clone())
@@ -1055,6 +1056,7 @@ pub fn build_main_window(
                 });
                 let err_cb = Rc::clone(&err_cb);
                 let rec_cb = Rc::clone(&rec_cb);
+                let sw_cb = Rc::clone(&sw_cb);
                 let b_box = b_box.clone();
                 let b_fix = b_fix.clone();
                 let pending = Rc::clone(&pending);
@@ -1067,6 +1069,9 @@ pub fn build_main_window(
                             }
                             if let Some(b) = b_box.upgrade() {
                                 b.set_visible(false);
+                            }
+                            if open_screen {
+                                sw_cb("screen");
                             }
                         }
                         Ok((Err(e), Some(fix))) => {
@@ -1091,9 +1096,9 @@ pub fn build_main_window(
                 .map(|v| v.state == VmState::Paused)
                 .unwrap_or(false);
             if is_paused {
-                run(|b, id| b.resume_vm(id));
+                run(|b, id| b.resume_vm(id), true);
             } else {
-                run(|b, id| b.start_vm(id));
+                run(|b, id| b.start_vm(id), true);
             }
         });
     }
@@ -1101,13 +1106,13 @@ pub fn build_main_window(
         let run = Rc::clone(&run_vm_action);
         details
             .shutdown_btn
-            .connect_clicked(move |_| run(|b, id| b.shutdown_vm(id)));
+            .connect_clicked(move |_| run(|b, id| b.shutdown_vm(id), false));
     }
     {
         let run = Rc::clone(&run_vm_action);
         details
             .reboot_btn
-            .connect_clicked(move |_| run(|b, id| b.reboot_vm(id)));
+            .connect_clicked(move |_| run(|b, id| b.reboot_vm(id), false));
     }
     {
         let st = Rc::clone(&state);
@@ -1119,9 +1124,9 @@ pub fn build_main_window(
                 .map(|v| v.state == VmState::Paused)
                 .unwrap_or(false);
             if is_paused {
-                run(|b, id| b.resume_vm(id));
+                run(|b, id| b.resume_vm(id), true);
             } else {
-                run(|b, id| b.pause_vm(id));
+                run(|b, id| b.pause_vm(id), false);
             }
         });
     }
@@ -1129,7 +1134,7 @@ pub fn build_main_window(
         let run = Rc::clone(&run_vm_action);
         details
             .save_btn
-            .connect_clicked(move |_| run(|b, id| b.save_vm_state(id)));
+            .connect_clicked(move |_| run(|b, id| b.save_vm_state(id), false));
     }
     {
         let win_weak = window.downgrade();
@@ -1151,7 +1156,7 @@ pub fn build_main_window(
                 "Forcing power off cuts power immediately like unplugging a machine. Unsaved data in the guest may be lost.",
                 "Force Off",
                 true,
-                move || run(|b, id| b.force_off_vm(id)),
+                move || run(|b, id| b.force_off_vm(id), false),
             );
         });
     }
