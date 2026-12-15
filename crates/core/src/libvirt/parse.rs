@@ -186,3 +186,37 @@ pub fn xml_escape(input: &str) -> String {
         .replace('\'', "&apos;")
         .replace('"', "&quot;")
 }
+
+/// Conservative pre-check that a QEMU D-Bus display `address` attribute refers to a single local
+/// `unix:` transport (not `tcp:`, `unixexec:`, `autolaunch:`, `ibus:`, or a `;`-separated list).
+/// The display crate performs the authoritative transport check when zbus parses the address.
+pub fn is_unix_dbus_address(address: &str) -> bool {
+    let trimmed = address.trim();
+    trimmed.starts_with("unix:") && !trimmed.contains(';') && !trimmed.chars().any(char::is_control)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dbus_display_address_precheck_accepts_only_single_unix_transport() {
+        assert!(is_unix_dbus_address("unix:path=/run/user/1000/qemu/dbus"));
+        assert!(is_unix_dbus_address("unix:abstract=/tmp/dbus-abc"));
+        assert!(is_unix_dbus_address("  unix:dir=/run/user/1000  "));
+
+        assert!(!is_unix_dbus_address(
+            "unixexec:path=/bin/sh,argv1=-c,argv2=id"
+        ));
+        assert!(!is_unix_dbus_address("tcp:host=example.com,port=12345"));
+        assert!(!is_unix_dbus_address("autolaunch:"));
+        assert!(!is_unix_dbus_address("ibus:"));
+        assert!(!is_unix_dbus_address(
+            "unix:path=/tmp/a;unixexec:path=/bin/sh"
+        ));
+        assert!(!is_unix_dbus_address(
+            "unix:path=/tmp/a\nunixexec:path=/bin/sh"
+        ));
+        assert!(!is_unix_dbus_address(""));
+    }
+}

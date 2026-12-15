@@ -36,6 +36,26 @@ pub struct VmDisplayWidget {
     alive: Rc<Cell<bool>>,
 }
 
+/// Pure clipboard focus policy. `WidgetExt::has_focus()` only reports the focus widget inside
+/// the toplevel and stays true while that window is inactive, so the window itself must be
+/// active as well before host<->guest clipboard text is exchanged.
+fn clipboard_sync_allowed(window_active: bool, captured: bool, screen_focused: bool) -> bool {
+    window_active && (captured || screen_focused)
+}
+
+/// True when `pic` is attached to a toplevel window that is currently the active window.
+fn screen_window_active(pic: &Picture) -> bool {
+    pic.root()
+        .and_then(|r| r.downcast::<gtk4::Window>().ok())
+        .is_some_and(|w| w.is_active())
+}
+
+/// Clipboard gate for the current widget state: active VKing window AND (captured input or
+/// keyboard focus on the VM screen).
+fn clipboard_gate(pic: &Picture, captured: &Cell<bool>) -> bool {
+    clipboard_sync_allowed(screen_window_active(pic), captured.get(), pic.has_focus())
+}
+
 impl VmDisplayWidget {
     pub fn connect(
         stream: GraphicsStream,
@@ -342,9 +362,10 @@ impl VmDisplayWidget {
                 if !alive_cb.get() || !clip_flag.load(Ordering::Relaxed) {
                     return;
                 }
-                let screen_focused =
-                    cap_cb.get() || pic_weak.upgrade().is_some_and(|p| p.has_focus());
-                if !screen_focused {
+                let Some(pic) = pic_weak.upgrade() else {
+                    return;
+                };
+                if !clipboard_gate(&pic, &cap_cb) {
                     return;
                 }
                 let tx = tx.clone();
@@ -353,8 +374,9 @@ impl VmDisplayWidget {
                 let pic_done = pic_weak.clone();
                 let cap_done = Rc::clone(&cap_cb);
                 cb.read_text_async(gtk4::gio::Cancellable::NONE, move |res| {
-                    let still_focused =
-                        cap_done.get() || pic_done.upgrade().is_some_and(|p| p.has_focus());
+                    let still_focused = pic_done
+                        .upgrade()
+                        .is_some_and(|p| clipboard_gate(&p, &cap_done));
                     if !clip_flag_done.load(Ordering::Relaxed) || !still_focused {
                         return;
                     }
@@ -377,12 +399,24 @@ impl VmDisplayWidget {
             let tx = input_tx.clone();
             let ar = Rc::clone(&auto_resize);
             let alive_t = Rc::clone(&alive);
+            let cap_t = Rc::clone(&captured);
+            let set_cap_t = Rc::clone(&set_captured);
+            let pic_focus_t = picture.downgrade();
             let last_sent_size = Cell::new((0u32, 0u32));
             let tick = Cell::new(0u32);
 
             glib::timeout_add_local(Duration::from_millis(250), move || {
                 if !alive_t.get() {
                     return glib::ControlFlow::Break;
+                }
+                // Release input capture when the VKing window loses focus (Alt-Tab etc.);
+                // clipboard sync and captured keyboard input must never outlive window focus.
+                if cap_t.get()
+                    && !pic_focus_t
+                        .upgrade()
+                        .is_some_and(|p| screen_window_active(&p))
+                {
+                    set_cap_t(false);
                 }
                 let t = tick.get().wrapping_add(1);
                 tick.set(t);
@@ -525,8 +559,9 @@ impl VmDisplayWidget {
                         DisplayEvent::ScanoutCopy(s) => paint_clone.set_copy_scanout(s),
                         DisplayEvent::UpdateCopy(u) => paint_clone.update_copy(u),
                         DisplayEvent::GuestClipboardText(text) => {
-                            let focused =
-                                cap_ev.get() || pic_ev.upgrade().is_some_and(|p| p.has_focus());
+                            let focused = pic_ev
+                                .upgrade()
+                                .is_some_and(|p| clipboard_gate(&p, &cap_ev));
                             if clip_ev.load(Ordering::Relaxed) && focused {
                                 *last_gc.borrow_mut() = text.clone();
                                 cb_host.set_text(&text);
@@ -608,7 +643,22 @@ pub fn widget_to_guest_coords(
 
 #[cfg(test)]
 mod tests {
-    use super::widget_to_guest_coords;
+    use super::{clipboard_sync_allowed, widget_to_guest_coords};
+
+    #[test]
+    fn clipboard_requires_active_window_and_screen_focus_or_capture() {
+        // Active window + captured input or screen focus -> allowed.
+        assert!(clipboard_sync_allowed(true, true, false));
+        assert!(clipboard_sync_allowed(true, false, true));
+        assert!(clipboard_sync_allowed(true, true, true));
+
+        // Window inactive (e.g. Alt-Tab away) -> never allowed, even with stale capture.
+        assert!(!clipboard_sync_allowed(false, true, true));
+        assert!(!clipboard_sync_allowed(false, true, false));
+
+        // Active window but neither focus nor capture -> not allowed.
+        assert!(!clipboard_sync_allowed(true, false, false));
+    }
 
     #[test]
     fn letterboxed_pointer_mapping() {

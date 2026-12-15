@@ -11,5 +11,8 @@ pub mod paintable;
 pub mod vnc;
 pub mod widget;
 
+/// Maximum clipboard payload accepted from a guest (both VNC and QEMU D-Bus clipboard).
+pub(crate) const MAX_CLIPBOARD_BYTES: usize = 1024 * 1024;
+
 pub use paintable::ActiveTransport;
 pub use widget::VmDisplayWidget;

@@ -14,6 +14,7 @@ use qemu_display::{
 use tracing::{debug, info, warn};
 use zbus::zvariant::Fd;
 
+use crate::MAX_CLIPBOARD_BYTES;
 use crate::audio::AudioControl;
 use crate::keymap::{QNUM_DELETE, QNUM_LEFT_ALT, QNUM_LEFT_CTRL};
 use crate::paintable::{CopyScanout, CopyUpdate, DamageRect, DmabufScanout, ShmScanout};
@@ -298,17 +299,26 @@ impl ClipboardHandler for DbusClipboardHandler {
         } else {
             return;
         };
-        if let Ok((_mime, bytes)) = self.proxy.request(selection, &[wanted]).await
-            && self.enabled.load(Ordering::Relaxed)
-            && let Ok(text) = String::from_utf8(bytes)
-        {
-            if let Ok(mut guard) = self.host_text.lock() {
-                *guard = text.clone();
+        if let Ok((_mime, bytes)) = self.proxy.request(selection, &[wanted]).await {
+            if !clipboard_payload_within_limit(bytes.len()) {
+                warn!(
+                    bytes = bytes.len(),
+                    limit = MAX_CLIPBOARD_BYTES,
+                    "ignoring oversized guest clipboard payload"
+                );
+                return;
             }
-            let _ = self
-                .event_tx
-                .send(DisplayEvent::GuestClipboardText(text))
-                .await;
+            if self.enabled.load(Ordering::Relaxed)
+                && let Ok(text) = String::from_utf8(bytes)
+            {
+                if let Ok(mut guard) = self.host_text.lock() {
+                    *guard = text.clone();
+                }
+                let _ = self
+                    .event_tx
+                    .send(DisplayEvent::GuestClipboardText(text))
+                    .await;
+            }
         }
     }
 
@@ -323,6 +333,9 @@ impl ClipboardHandler for DbusClipboardHandler {
             return Ok(("text/plain;charset=utf-8".to_string(), Vec::new()));
         }
         let text = self.host_text.lock().map(|g| g.clone()).unwrap_or_default();
+        if !clipboard_payload_within_limit(text.len()) {
+            return Ok(("text/plain;charset=utf-8".to_string(), Vec::new()));
+        }
         Ok(("text/plain;charset=utf-8".to_string(), text.into_bytes()))
     }
 }
@@ -556,8 +569,33 @@ pub async fn open_p2p_connection(stream: UnixStream) -> Result<zbus::Connection,
         .map_err(|e| format!("P2P D-Bus connection failed: {e}"))
 }
 
+/// Guest clipboard payloads larger than `MAX_CLIPBOARD_BYTES` are dropped rather than copied
+/// into the host clipboard (matching the VNC `ServerCutText` limit).
+fn clipboard_payload_within_limit(len: usize) -> bool {
+    len <= MAX_CLIPBOARD_BYTES
+}
+
+/// Validate a QEMU D-Bus display address from a domain XML `<graphics type='dbus' address='...'>`.
+///
+/// Only local AF_UNIX transports are accepted. zbus also understands `unixexec:` (spawns an
+/// arbitrary program when connecting), `tcp:` / `nonce-tcp:` (connects to a remote host), and
+/// `autolaunch:` / `ibus:` (spawn helper programs). Domain XML is untrusted input (imported VM
+/// definitions), so none of those may ever be triggered by a VM definition.
+pub fn is_local_dbus_display_address(address: &str) -> bool {
+    address
+        .parse::<zbus::Address>()
+        .map(|addr| matches!(addr.transport(), zbus::address::Transport::Unix(_)))
+        .unwrap_or(false)
+}
+
 /// Build a bus `zbus::Connection` from a D-Bus address string.
 pub async fn open_address_connection(address: &str) -> Result<zbus::Connection, String> {
+    if !is_local_dbus_display_address(address) {
+        return Err(
+            "refusing QEMU D-Bus display address: only local unix: socket addresses are allowed"
+                .into(),
+        );
+    }
     let builder = zbus::connection::Builder::address(address)
         .map_err(|e| format!("invalid D-Bus address '{address}': {e}"))?;
     builder
@@ -568,4 +606,42 @@ pub async fn open_address_connection(address: &str) -> Result<zbus::Connection, 
 
 pub fn log_disconnect(err: &str) {
     warn!("D-Bus display disconnected: {err}");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dbus_display_address_accepts_only_local_unix_transports() {
+        assert!(is_local_dbus_display_address(
+            "unix:path=/run/user/1000/qemu/dbus"
+        ));
+        assert!(is_local_dbus_display_address(
+            "unix:abstract=/tmp/dbus-abc123"
+        ));
+
+        // `unixexec:` executes an arbitrary command when zbus connects.
+        assert!(!is_local_dbus_display_address(
+            "unixexec:path=/bin/sh,argv1=-c,argv2=id"
+        ));
+        // Remote / non-local transports.
+        assert!(!is_local_dbus_display_address(
+            "tcp:host=example.com,port=12345"
+        ));
+        assert!(!is_local_dbus_display_address(
+            "nonce-tcp:host=127.0.0.1,port=12345,noncefile=/tmp/n"
+        ));
+        assert!(!is_local_dbus_display_address("autolaunch:"));
+        assert!(!is_local_dbus_display_address("ibus:"));
+        assert!(!is_local_dbus_display_address("not a D-Bus address"));
+        assert!(!is_local_dbus_display_address(""));
+    }
+
+    #[test]
+    fn guest_clipboard_payloads_are_capped_at_one_mib() {
+        assert!(clipboard_payload_within_limit(0));
+        assert!(clipboard_payload_within_limit(MAX_CLIPBOARD_BYTES));
+        assert!(!clipboard_payload_within_limit(MAX_CLIPBOARD_BYTES + 1));
+    }
 }
