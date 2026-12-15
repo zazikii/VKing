@@ -22,7 +22,9 @@ use virt::sys;
 use crate::backend::{Backend, BackendEvent, DeleteOptions, GraphicsStream};
 use crate::error::{CoreError, CoreResult};
 use crate::libvirt::events::{LifecycleSubscription, RawLifecycleEvent, ensure_event_loop_running};
-use crate::libvirt::parse::{parse_domain_meta, parse_snapshot_xml, xml_escape};
+use crate::libvirt::parse::{
+    is_unix_dbus_address, parse_domain_meta, parse_snapshot_xml, xml_escape,
+};
 use crate::libvirt::stats::StatsTracker;
 use crate::model::{GraphicsKind, SnapshotInfo, UsbHostDevice, VmState, VmSummary};
 
@@ -370,7 +372,7 @@ fn worker_main(
     let mut stats_tracker = StatsTracker::default();
     let mut next_stats_at = Instant::now() + STATS_INTERVAL;
 
-    loop {
+    'worker: loop {
         let cmd = if stats_visible {
             let wait = next_stats_at.saturating_duration_since(Instant::now());
             match cmd_rx.recv_timeout(wait) {
@@ -403,10 +405,15 @@ fn worker_main(
                     }
                 }
                 WorkerCmd::LifecycleSignal(_ev) => {
-                    // Coalesce any burst of lifecycle signals already queued.
+                    // Coalesce any burst of lifecycle signals already queued. `Shutdown` must
+                    // break out of the worker loop — treating it as a handled no-op here would
+                    // drop the only shutdown request and make `Drop for LibvirtBackend` block
+                    // forever in `join()`.
                     while let Ok(next) = cmd_rx.try_recv() {
-                        if !matches!(next, WorkerCmd::LifecycleSignal(_)) {
-                            handle_command(&conn, next, &event_tx);
+                        match next {
+                            WorkerCmd::LifecycleSignal(_) => {}
+                            WorkerCmd::Shutdown => break 'worker,
+                            other => handle_command(&conn, other, &event_tx),
                         }
                     }
                     match collect_vm_summaries(&conn) {
@@ -728,20 +735,29 @@ fn open_graphics_impl(conn: &Connect, uuid: &str) -> CoreResult<GraphicsStream> 
         }
     }
 
-    // 2. Non-P2P D-Bus address if configured.
+    // 2. Non-P2P D-Bus address if configured. Only local unix: sockets are accepted:
+    //    domain XML is untrusted input and zbus would otherwise honour `unixexec:`
+    //    (spawns a process) or `tcp:` (dials a remote host).
+    let mut refused_display: Option<String> = None;
     for g in &meta.graphics {
         if let GraphicsKind::Dbus {
             address: Some(addr),
             ..
         } = g
         {
-            return Ok(GraphicsStream::DbusAddress {
-                address: addr.clone(),
-            });
+            if is_unix_dbus_address(addr) {
+                return Ok(GraphicsStream::DbusAddress {
+                    address: addr.clone(),
+                });
+            }
+            let reason = "refusing QEMU D-Bus display address from VM XML: only local unix: sockets are allowed".to_string();
+            warn!("{reason}");
+            refused_display = Some(reason);
         }
     }
 
-    // 3. VNC fallback: prefer virDomainOpenGraphicsFD, then TCP localhost port.
+    // 3. VNC fallback: prefer virDomainOpenGraphicsFD, then TCP loopback port.
+    let mut refused_vnc: Option<String> = None;
     for g in &meta.graphics {
         if let GraphicsKind::Vnc {
             listen,
@@ -758,18 +774,48 @@ fn open_graphics_impl(conn: &Connect, uuid: &str) -> CoreResult<GraphicsStream> 
                 return Ok(GraphicsStream::VncFd { stream });
             }
             if let Some(port) = *port {
-                let host = listen
-                    .as_deref()
-                    .filter(|h| !h.is_empty() && *h != "0.0.0.0")
-                    .unwrap_or("127.0.0.1")
-                    .to_string();
-                return Ok(GraphicsStream::VncTcp { host, port });
+                match vnc_loopback_host(listen.as_deref()) {
+                    Ok(host) => return Ok(GraphicsStream::VncTcp { host, port }),
+                    Err(reason) => {
+                        warn!("{reason}");
+                        refused_vnc = Some(reason);
+                    }
+                }
             }
         }
     }
 
+    if let Some(reason) = refused_vnc.or(refused_display) {
+        return Err(CoreError::GraphicsUnavailable(reason));
+    }
+
     Err(CoreError::GraphicsUnavailable(
         "VM has no D-Bus or VNC graphics device configured (add `<graphics type='dbus' p2p='yes'>` in Edit VM).".into(),
+    ))
+}
+
+/// Resolve the loopback host for the VNC TCP fallback.
+///
+/// Domain XML is untrusted input (imported VM definitions), so `<graphics type='vnc' listen='...'>`
+/// must never make VKing dial a non-loopback host. Listen-any wildcard addresses are mapped to
+/// their loopback equivalent; explicit non-loopback addresses are refused.
+fn vnc_loopback_host(listen: Option<&str>) -> Result<String, String> {
+    let Some(raw) = listen.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok("127.0.0.1".to_string());
+    };
+    if raw.eq_ignore_ascii_case("localhost") {
+        return Ok("127.0.0.1".to_string());
+    }
+    if let Ok(ip) = raw.parse::<std::net::IpAddr>() {
+        if ip.is_loopback() {
+            return Ok(ip.to_string());
+        }
+        if ip.is_unspecified() {
+            return Ok(if ip.is_ipv6() { "::1" } else { "127.0.0.1" }.to_string());
+        }
+    }
+    Err(format!(
+        "refusing VNC TCP fallback to non-loopback listen address '{raw}'"
     ))
 }
 
@@ -1027,4 +1073,34 @@ fn create_qcow2_volume_impl(
     let vol = StorageVol::create_xml(&pool, &vol_xml, 0)?;
     let path = vol.path()?;
     Ok(PathBuf::from(path))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vnc_tcp_fallback_only_dials_loopback_hosts() {
+        assert_eq!(vnc_loopback_host(None).as_deref(), Ok("127.0.0.1"));
+        assert_eq!(vnc_loopback_host(Some("")).as_deref(), Ok("127.0.0.1"));
+        assert_eq!(
+            vnc_loopback_host(Some("0.0.0.0")).as_deref(),
+            Ok("127.0.0.1")
+        );
+        assert_eq!(vnc_loopback_host(Some("::")).as_deref(), Ok("::1"));
+        assert_eq!(
+            vnc_loopback_host(Some("127.0.0.1")).as_deref(),
+            Ok("127.0.0.1")
+        );
+        assert_eq!(
+            vnc_loopback_host(Some("localhost")).as_deref(),
+            Ok("127.0.0.1")
+        );
+        assert_eq!(vnc_loopback_host(Some("::1")).as_deref(), Ok("::1"));
+
+        // Explicit non-loopback listen addresses from untrusted domain XML are refused.
+        assert!(vnc_loopback_host(Some("192.168.1.10")).is_err());
+        assert!(vnc_loopback_host(Some("10.0.0.5")).is_err());
+        assert!(vnc_loopback_host(Some("evil.example.com")).is_err());
+    }
 }

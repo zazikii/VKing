@@ -16,6 +16,7 @@ use async_channel::{Receiver, Sender};
 use qemu_display::MouseButton;
 use tracing::{debug, info, warn};
 
+use crate::MAX_CLIPBOARD_BYTES;
 use crate::dbus::{DisplayEvent, InputCmd};
 use crate::keymap::{QNUM_DELETE, QNUM_LEFT_ALT, QNUM_LEFT_CTRL};
 use crate::paintable::{CopyScanout, CopyUpdate, MAX_FRAME_DIM, MAX_FRAME_PIXELS, PIXMAN_X8R8G8B8};
@@ -25,7 +26,6 @@ const ENC_COPYRECT: i32 = 1;
 const ENC_DESKTOP_SIZE: i32 = -223;
 const ENC_QEMU_EXTENDED_KEY: i32 = -258;
 const ENC_EXTENDED_DESKTOP_SIZE: i32 = -308;
-const MAX_CLIPBOARD_BYTES: usize = 1024 * 1024;
 const MAX_DESKTOP_NAME_BYTES: usize = 4096;
 
 /// Validate VNC framebuffer dimensions against `MAX_FRAME_DIM` and `MAX_FRAME_PIXELS`
