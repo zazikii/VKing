@@ -3,6 +3,7 @@
 pub mod backend;
 pub mod capabilities;
 pub mod error;
+pub mod iso9660;
 pub mod libvirt;
 pub mod model;
 pub mod settings;
