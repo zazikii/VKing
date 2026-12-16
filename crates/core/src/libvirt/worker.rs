@@ -17,6 +17,7 @@ use virt::connect::Connect;
 use virt::domain::Domain;
 use virt::storage_pool::StoragePool;
 use virt::storage_vol::StorageVol;
+use virt::stream::Stream;
 use virt::sys;
 
 use crate::backend::{Backend, BackendEvent, DeleteOptions, GraphicsStream};
@@ -29,6 +30,10 @@ use crate::libvirt::stats::StatsTracker;
 use crate::model::{GraphicsKind, SnapshotInfo, UsbHostDevice, VmState, VmSummary};
 
 const STATS_INTERVAL: Duration = Duration::from_secs(1);
+/// How long `virDomainSendKey` holds each key down.
+const SEND_KEY_HOLD_MS: u32 = 60;
+/// Chunk size for `virStreamSend` when uploading volume contents.
+const UPLOAD_CHUNK: usize = 64 * 1024;
 
 /// Local libvirt URIs accepted by VKing v1 (remote hosts are out of scope so local
 /// disk cleanup and host diagnostics can never run against a remote host's paths).
@@ -127,6 +132,28 @@ enum WorkerCmd {
         reply: StdSender<CoreResult<PathBuf>>,
     },
     DomainCapabilitiesXml(StdSender<CoreResult<String>>),
+    UploadVolume {
+        pool_dir: PathBuf,
+        filename: String,
+        data: Vec<u8>,
+        reply: StdSender<CoreResult<PathBuf>>,
+    },
+    DeleteVolume {
+        path: PathBuf,
+        reply: StdSender<CoreResult<()>>,
+    },
+    SendKey {
+        uuid: String,
+        keycodes: Vec<u32>,
+        reply: StdSender<CoreResult<()>>,
+    },
+    SetMetadataElement {
+        uuid: String,
+        ns_uri: String,
+        ns_prefix: String,
+        element_xml: Option<String>,
+        reply: StdSender<CoreResult<()>>,
+    },
     Shutdown,
 }
 
@@ -318,6 +345,50 @@ impl Backend for LibvirtBackend {
             pool_dir,
             filename,
             size_gib,
+            reply,
+        })
+    }
+
+    fn upload_volume(&self, pool_dir: &Path, filename: &str, data: Vec<u8>) -> CoreResult<PathBuf> {
+        let pool_dir = pool_dir.to_path_buf();
+        let filename = filename.to_string();
+        self.call(|reply| WorkerCmd::UploadVolume {
+            pool_dir,
+            filename,
+            data,
+            reply,
+        })
+    }
+
+    fn delete_volume(&self, path: &Path) -> CoreResult<()> {
+        let path = path.to_path_buf();
+        self.call(|reply| WorkerCmd::DeleteVolume { path, reply })
+    }
+
+    fn send_key(&self, uuid: &str, linux_keycodes: Vec<u32>) -> CoreResult<()> {
+        let uuid = uuid.to_string();
+        self.call(|reply| WorkerCmd::SendKey {
+            uuid,
+            keycodes: linux_keycodes,
+            reply,
+        })
+    }
+
+    fn set_metadata_element(
+        &self,
+        uuid: &str,
+        ns_uri: &str,
+        ns_prefix: &str,
+        element_xml: Option<String>,
+    ) -> CoreResult<()> {
+        let uuid = uuid.to_string();
+        let ns_uri = ns_uri.to_string();
+        let ns_prefix = ns_prefix.to_string();
+        self.call(|reply| WorkerCmd::SetMetadataElement {
+            uuid,
+            ns_uri,
+            ns_prefix,
+            element_xml,
             reply,
         })
     }
@@ -605,6 +676,59 @@ fn handle_command(conn: &Connect, cmd: WorkerCmd, event_tx: &Sender<BackendEvent
                 .map_err(CoreError::from);
             let _ = reply.send(res);
         }
+        WorkerCmd::UploadVolume {
+            pool_dir,
+            filename,
+            data,
+            reply,
+        } => {
+            let _ = reply.send(upload_volume_impl(conn, &pool_dir, &filename, &data));
+        }
+        WorkerCmd::DeleteVolume { path, reply } => {
+            let _ = reply.send(delete_volume_impl(conn, &path));
+        }
+        WorkerCmd::SendKey {
+            uuid,
+            keycodes,
+            reply,
+        } => {
+            let res = lookup_domain(conn, &uuid).and_then(|dom| {
+                let mut codes = keycodes;
+                dom.send_key(
+                    sys::VIR_KEYCODE_SET_LINUX,
+                    SEND_KEY_HOLD_MS,
+                    codes.as_mut_ptr(),
+                    codes.len() as i32,
+                    0,
+                )
+                .map_err(CoreError::from)
+            });
+            let _ = reply.send(res);
+        }
+        WorkerCmd::SetMetadataElement {
+            uuid,
+            ns_uri,
+            ns_prefix,
+            element_xml,
+            reply,
+        } => {
+            let res = lookup_domain(conn, &uuid).and_then(|dom| {
+                let mut flags = sys::VIR_DOMAIN_AFFECT_CONFIG;
+                if dom.is_active().unwrap_or(false) {
+                    flags |= sys::VIR_DOMAIN_AFFECT_LIVE;
+                }
+                dom.set_metadata(
+                    sys::VIR_DOMAIN_METADATA_ELEMENT as i32,
+                    element_xml.as_deref(),
+                    Some(&ns_prefix),
+                    Some(&ns_uri),
+                    flags,
+                )
+                .map_err(CoreError::from)
+            });
+            push_refresh_on_ok(conn, &res, event_tx);
+            let _ = reply.send(res);
+        }
         WorkerCmd::SetStatsVisible(_) | WorkerCmd::LifecycleSignal(_) | WorkerCmd::Shutdown => {}
     }
 }
@@ -674,13 +798,30 @@ fn summarize_domain(dom: &Domain) -> CoreResult<VmSummary> {
         graphics: meta.graphics,
         disk_paths: meta.disk_paths,
         fallback_notes: meta.fallback_notes,
+        auto_install: meta.auto_install,
     })
 }
 
 fn delete_domain_impl(conn: &Connect, uuid: &str, opts: &DeleteOptions) -> CoreResult<()> {
     let dom = lookup_domain(conn, uuid)?;
+    // The automatic-install answer disc holds the account password and is not one of the
+    // VM's disks: always delete it, and keep the VM (which tracks it) if that fails.
+    let answer_media = dom
+        .xml_desc(sys::VIR_DOMAIN_XML_INACTIVE)
+        .ok()
+        .and_then(|xml| crate::auto_install::parse_auto_install(&xml))
+        .and_then(|info| info.media);
     if dom.is_active().unwrap_or(false) {
         dom.destroy()?;
+    }
+    if let Some(media) = &answer_media
+        && let Err(e) = delete_volume_impl(conn, media)
+    {
+        warn!(uuid, "answer disc not deleted: {e}");
+        return Err(CoreError::Other(format!(
+            "{} Then delete the VM again.",
+            crate::auto_install::answer_disc_delete_message(media)
+        )));
     }
 
     let undefine_flags = sys::VIR_DOMAIN_UNDEFINE_MANAGED_SAVE
@@ -1073,6 +1214,97 @@ fn create_qcow2_volume_impl(
     let vol = StorageVol::create_xml(&pool, &vol_xml, 0)?;
     let path = vol.path()?;
     Ok(PathBuf::from(path))
+}
+
+fn upload_volume_impl(
+    conn: &Connect,
+    pool_dir: &Path,
+    filename: &str,
+    data: &[u8],
+) -> CoreResult<PathBuf> {
+    let pool = ensure_storage_pool(conn, pool_dir)?;
+    let unique_name = pick_unique_volume_name(&pool, filename);
+    let len = data.len() as u64;
+    // Mode 0600: the answer disc can hold a password; only root/QEMU may read it.
+    let vol_xml = format!(
+        "<volume type='file'>\n\
+           <name>{}</name>\n\
+           <capacity unit='bytes'>{len}</capacity>\n\
+           <allocation unit='bytes'>0</allocation>\n\
+           <target>\n\
+             <format type='raw'/>\n\
+             <permissions><mode>0600</mode></permissions>\n\
+           </target>\n\
+         </volume>",
+        xml_escape(&unique_name),
+    );
+    let vol = StorageVol::create_xml(&pool, &vol_xml, 0)?;
+    let uploaded = (|| -> CoreResult<PathBuf> {
+        let stream = Stream::new(conn, 0)?;
+        if let Err(e) = vol.upload(&stream, 0, len, 0) {
+            let _ = stream.abort();
+            return Err(e.into());
+        }
+        if let Err(e) = send_all(&stream, data) {
+            let _ = stream.abort();
+            return Err(e);
+        }
+        stream.finish()?;
+        Ok(PathBuf::from(vol.path()?))
+    })();
+    if uploaded.is_err() {
+        let _ = vol.delete(0);
+    }
+    uploaded
+}
+
+fn send_all(stream: &Stream, data: &[u8]) -> CoreResult<()> {
+    for chunk in data.chunks(UPLOAD_CHUNK) {
+        let mut offset = 0;
+        while offset < chunk.len() {
+            match stream.send(&chunk[offset..])? {
+                n if n > 0 => offset += n as usize,
+                _ => {
+                    return Err(CoreError::Other(
+                        "libvirt closed the upload stream early".into(),
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn delete_volume_impl(conn: &Connect, path: &Path) -> CoreResult<()> {
+    let path_str = path.to_string_lossy();
+    let vol = conn.lookup_storage_vol_by_path(&path_str).or_else(|e| {
+        // The pool may not have been refreshed since the volume appeared: refresh the pool
+        // that already owns the directory (never define a new one here) and retry.
+        let parent = path.parent().map(|p| p.to_string_lossy().to_string());
+        match parent.and_then(|p| conn.lookup_storage_pool_by_target_path(&p).ok()) {
+            Some(pool) => {
+                let _ = pool.refresh(0);
+                conn.lookup_storage_vol_by_path(&path_str)
+            }
+            None => Err(e),
+        }
+    });
+    match vol {
+        Ok(vol) => vol.delete(0).map_err(CoreError::from),
+        // Never unlink the file ourselves: the path comes from domain XML. Report success only
+        // when nothing is left behind, so a password-bearing disc is never silently kept.
+        Err(_) => match path.try_exists() {
+            Ok(false) => Ok(()),
+            Ok(true) => Err(CoreError::Other(format!(
+                "libvirt does not manage {} as a storage volume",
+                path.display()
+            ))),
+            Err(e) => Err(CoreError::Other(format!(
+                "could not check {}: {e}",
+                path.display()
+            ))),
+        },
+    }
 }
 
 #[cfg(test)]

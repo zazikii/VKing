@@ -73,6 +73,7 @@ VKing is a lightweight desktop front end for KVM/QEMU through libvirt (`qemu:///
 | VM display | D-Bus P2P DMABUF, D-Bus SHM (`ScanoutMap`), raw copy, RFB 3.8 VNC | `VmPaintable` + `GtkGraphicsOffload`, debounced guest resize, `F11` chrome-free fullscreen, collapsible sidebar (`Ctrl+B`) |
 | Input, clipboard, audio | German ISO/AltGr keyboard, relative/absolute mouse, opt-in per-VM UTF-8 clipboard, sound | QNUM hardware scancodes, opt-in focus-gated `org.qemu.Display1.Clipboard` (off by default), off-thread `cpal` playback with mute toggle |
 | New VMs (4-step wizard) | Linux & Windows 11 from ISO (`virtio-win` prompt for Windows) | Probes QEMU, libvirt, OVMF, `swtpm`, `io_uring`, GPU drivers and btrfs CoW; explains every downgrade |
+| Windows auto-install | Windows 11 Home/Pro/Education, local account | Answer file + ISO built in Rust, uploaded via libvirt, account asked in a popup on first start, disc deleted after setup |
 | Hardware editing | CPU, RAM, Display/3D & render node, disks/ISOs, NICs/queues, USB passthrough, `virtiofs` shared folders (read-only by default), boot order | Span-based surgical XML edits (`roxmltree`), plus `JetBrains Mono` raw XML editor validated via `VIR_DOMAIN_DEFINE_VALIDATE` |
 | Snapshots | Internal & external domain snapshots | List, create, confirmed restore and confirmed delete |
 | Host readiness | `/dev/kvm`, `libvirtd`, groups, `default` network, UFW/IPv4 forwarding, OVMF, GPU driver, btrfs CoW | First-start and on-demand Setup Check with exact distro-specific copyable fix commands |

@@ -115,4 +115,30 @@ pub trait Backend: Send + Sync {
 
     /// Return raw domain capabilities XML from libvirt for capability probing.
     fn domain_capabilities_xml(&self) -> CoreResult<String>;
+
+    /// Create a raw volume (mode 0600) in the pool for `pool_dir` and upload `data` into it via
+    /// libvirt's storage stream API. Returns the volume's path.
+    fn upload_volume(
+        &self,
+        pool_dir: &std::path::Path,
+        filename: &str,
+        data: Vec<u8>,
+    ) -> CoreResult<PathBuf>;
+
+    /// Delete the storage volume at `path`. A path libvirt does not know is not an error.
+    fn delete_volume(&self, path: &std::path::Path) -> CoreResult<()>;
+
+    /// Press and release keys in a running VM (Linux input keycodes).
+    fn send_key(&self, uuid: &str, linux_keycodes: Vec<u32>) -> CoreResult<()>;
+
+    /// Set (or with `None`, remove) a custom metadata element in namespace `ns_uri`.
+    /// `element_xml` carries no prefix or `xmlns`; libvirt adds `ns_prefix`. Applies to the
+    /// persistent config and, when the VM is running, to the live definition too.
+    fn set_metadata_element(
+        &self,
+        uuid: &str,
+        ns_uri: &str,
+        ns_prefix: &str,
+        element_xml: Option<String>,
+    ) -> CoreResult<()>;
 }

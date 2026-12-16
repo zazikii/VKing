@@ -1,14 +1,17 @@
 //! Core VM management logic for `vmui` (intentionally GTK-free).
 
+pub mod auto_install;
 pub mod backend;
 pub mod capabilities;
 pub mod error;
+pub mod iso9660;
 pub mod libvirt;
 pub mod model;
 pub mod settings;
 pub mod setup_check;
 pub mod updater;
 pub mod vm_builder;
+pub mod win_unattend;
 pub mod xml_patch;
 
 /// Application name kept in a single constant so renaming touches one place.

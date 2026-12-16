@@ -15,6 +15,7 @@ use gtk4::{
 use vmui_core::capabilities::probe_host_capabilities;
 use vmui_core::settings::AppSettings;
 use vmui_core::vm_builder::build_new_vm_xml;
+use vmui_core::win_unattend::WindowsEdition;
 use vmui_core::{APP_NAME, Backend, CreateVmSpec, GuestOs, HostCapabilities};
 
 use crate::theme::bind_reduced_motion;
@@ -23,7 +24,7 @@ pub fn open_create_vm_wizard(
     parent: &impl IsA<Window>,
     backend: Arc<dyn Backend>,
     defaults: &AppSettings,
-    on_created: impl Fn(String, Option<String>) + 'static,
+    on_created: impl Fn(String, Option<String>, Option<String>) + 'static,
 ) {
     let dialog = Window::builder()
         .transient_for(parent)
@@ -126,6 +127,48 @@ pub fn open_create_vm_wizard(
     win_note.set_xalign(0.0);
     win_box.append(&win_note);
 
+    // Automatic install: local account asked in a popup on first start, everything else unattended.
+    let auto_row = GtkBox::new(Orientation::Horizontal, 10);
+    let auto_txt = GtkBox::new(Orientation::Vertical, 2);
+    auto_txt.set_hexpand(true);
+    let auto_title = Label::new(Some("Install Windows automatically"));
+    auto_title.add_css_class("heading-md");
+    auto_title.set_halign(Align::Start);
+    let auto_desc = Label::new(Some(
+        "VKing asks for a username and password the first time you start the VM. \
+         Everything else installs on its own.",
+    ));
+    auto_desc.add_css_class("text-secondary");
+    auto_desc.set_halign(Align::Start);
+    auto_desc.set_wrap(true);
+    auto_desc.set_xalign(0.0);
+    auto_txt.append(&auto_title);
+    auto_txt.append(&auto_desc);
+    let auto_switch = Switch::new();
+    auto_switch.set_valign(Align::Center);
+    auto_switch.set_active(true);
+    auto_row.append(&auto_txt);
+    auto_row.append(&auto_switch);
+    win_box.append(&auto_row);
+
+    let edition_row = GtkBox::new(Orientation::Horizontal, 10);
+    let edition_lbl = Label::new(Some("Windows edition"));
+    edition_lbl.add_css_class("text-secondary");
+    let edition_labels: Vec<&str> = WindowsEdition::ALL.iter().map(|e| e.label()).collect();
+    let edition_dd = DropDown::new(
+        Some(StringList::new(&edition_labels)),
+        gtk4::Expression::NONE,
+    );
+    edition_dd.set_selected(
+        WindowsEdition::ALL
+            .iter()
+            .position(|e| *e == WindowsEdition::Pro)
+            .unwrap_or(0) as u32,
+    );
+    edition_row.append(&edition_lbl);
+    edition_row.append(&edition_dd);
+    win_box.append(&edition_row);
+
     let vwin_lbl = Label::new(Some(
         "virtio-win driver ISO (recommended for VirtIO disk & network during Windows setup):",
     ));
@@ -142,7 +185,43 @@ pub fn open_create_vm_wizard(
     vwin_row.append(&vwin_entry);
     vwin_row.append(&vwin_browse);
     win_box.append(&vwin_row);
+
+    let no_virtio_warn = Label::new(Some(
+        "Without a virtio-win ISO the disk uses SATA and the network card uses Intel e1000e. \
+         Both work, but are slower than VirtIO.",
+    ));
+    no_virtio_warn.add_css_class("warn-banner");
+    no_virtio_warn.set_wrap(true);
+    no_virtio_warn.set_xalign(0.0);
+    win_box.append(&no_virtio_warn);
     step1.append(&win_box);
+
+    // The SATA/e1000e warning only applies to automatic installs without virtio-win.
+    let update_auto_ui: Rc<dyn Fn()> = {
+        let switch_w = auto_switch.downgrade();
+        let edition_w = edition_dd.downgrade();
+        let vwin_w = vwin_entry.downgrade();
+        let warn_w = no_virtio_warn.downgrade();
+        Rc::new(move || {
+            let auto_on = switch_w.upgrade().is_some_and(|s| s.is_active());
+            let no_virtio = vwin_w.upgrade().is_none_or(|e| e.text().trim().is_empty());
+            if let Some(dd) = edition_w.upgrade() {
+                dd.set_sensitive(auto_on);
+            }
+            if let Some(w) = warn_w.upgrade() {
+                w.set_visible(auto_on && no_virtio);
+            }
+        })
+    };
+    update_auto_ui();
+    {
+        let upd = Rc::clone(&update_auto_ui);
+        auto_switch.connect_active_notify(move |_| upd());
+    }
+    {
+        let upd = Rc::clone(&update_auto_ui);
+        vwin_entry.connect_changed(move |_| upd());
+    }
 
     stack.add_named(&step1, Some("step1"));
 
@@ -539,6 +618,8 @@ pub fn open_create_vm_wizard(
         let gpu_paths = Rc::clone(&gpu_paths);
         let start_check = start_check.clone();
         let caps_st = Rc::clone(&caps_state);
+        let auto_switch = auto_switch.clone();
+        let edition_dd = edition_dd.clone();
 
         Rc::new(move || -> CreateVmSpec {
             let os = if os_dd.selected() == 1 {
@@ -575,6 +656,12 @@ pub fn open_create_vm_wizard(
                 enable_venus_experimental: enable_3d && venus_switch.is_active(),
                 rendernode,
                 start_immediately: start_check.is_active(),
+                auto_install: (os == GuestOs::Windows11 && auto_switch.is_active()).then(|| {
+                    WindowsEdition::ALL
+                        .get(edition_dd.selected() as usize)
+                        .copied()
+                        .unwrap_or(WindowsEdition::Pro)
+                }),
             }
         })
     };
@@ -639,7 +726,8 @@ pub fn open_create_vm_wizard(
                          Disk:     {} GiB qcow2 (virtio + dedicated iothread, cache=none, discard=unmap)\n\
                          Network:  default (virtio, {} queue(s))\n\
                          Display:  {}\n\
-                         Venus:    {}",
+                         Venus:    {}\n\
+                         Install:  {}",
                         spec.name,
                         spec.os.label(),
                         spec.iso_path.display(),
@@ -652,6 +740,13 @@ pub fn open_create_vm_wizard(
                             "Enabled (experimental <qemu:override>)"
                         } else {
                             "Off"
+                        },
+                        match spec.auto_install {
+                            Some(edition) => format!(
+                                "Automatic — Windows 11 {}, local account (asked on first start)",
+                                edition.label()
+                            ),
+                            None => "Manual".to_string(),
                         }
                     ));
                 }
@@ -745,7 +840,7 @@ pub fn open_create_vm_wizard(
             let (tx, rx) = async_channel::bounded(1);
 
             std::thread::spawn(move || {
-                let res = (|| -> vmui_core::CoreResult<(String, Option<String>)> {
+                let res = (|| -> vmui_core::CoreResult<(String, Option<String>, Option<String>)> {
                     let vol_name = format!("{}.qcow2", spec.name);
                     let disk_path = backend_bg.create_qcow2_volume(
                         &spec.storage_dir,
@@ -754,7 +849,10 @@ pub fn open_create_vm_wizard(
                     )?;
                     let generated = build_new_vm_xml(&spec, &disk_path, &caps);
                     let vm = backend_bg.define_vm_xml(&generated.xml, true)?;
-                    let start_error = if spec.start_immediately {
+                    // Automatic installs never start here: the account popup comes first.
+                    let account_prompt = (spec.auto_install.is_some() && spec.start_immediately)
+                        .then(|| spec.name.clone());
+                    let start_error = if spec.start_immediately && spec.auto_install.is_none() {
                         match backend_bg.start_vm(&vm.uuid) {
                             Ok(()) => None,
                             Err(e) => {
@@ -772,7 +870,7 @@ pub fn open_create_vm_wizard(
                     } else {
                         None
                     };
-                    Ok((vm.uuid, start_error))
+                    Ok((vm.uuid, start_error, account_prompt))
                 })();
                 let _ = tx.send_blocking(res);
             });
@@ -783,8 +881,8 @@ pub fn open_create_vm_wizard(
             let on_created = Rc::clone(&on_created);
             glib::spawn_future_local(async move {
                 match rx.recv().await {
-                    Ok(Ok((uuid, start_error))) => {
-                        on_created(uuid, start_error);
+                    Ok(Ok((uuid, start_error, account_prompt))) => {
+                        on_created(uuid, start_error, account_prompt);
                         if let Some(d) = dlg_w.upgrade() {
                             d.close();
                         }

@@ -11,6 +11,7 @@ pub struct ParsedDomainMeta {
     pub is_windows_hint: bool,
     pub has_3d_accel: bool,
     pub fallback_notes: Vec<String>,
+    pub auto_install: Option<crate::auto_install::AutoInstallInfo>,
 }
 
 pub fn parse_domain_meta(xml: &str) -> ParsedDomainMeta {
@@ -27,6 +28,7 @@ pub fn parse_domain_meta(xml: &str) -> ParsedDomainMeta {
         meta.is_windows_hint = true;
     }
     if let Some(metadata) = root.children().find(|n| n.has_tag_name("metadata")) {
+        meta.auto_install = crate::auto_install::parse_auto_install_in(metadata);
         let lower = xml[metadata.range()].to_ascii_lowercase();
         if lower.contains("win11") || lower.contains("windows") {
             meta.is_windows_hint = true;

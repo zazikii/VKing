@@ -94,3 +94,20 @@ Never run `vking` as root. Add your regular user to the `libvirt` and `kvm` grou
 ```bash
 sudo usermod -aG libvirt,kvm "$USER"
 ```
+
+---
+
+## Automatic Windows install
+
+New Windows 11 VMs install unattended when **Install Windows automatically** is on in the Create VM wizard. On the first **Start**, VKing asks for the local account's username and password. It then builds an `autounattend.xml` answer file, packs it into a small ISO and uploads it into the VM disk's storage pool as `<vm-name>-autounattend.iso`. The ISO is attached as an extra CD-ROM, and the VM boots.
+
+- **"Press any key to boot from CD or DVD":** VKing presses Enter for you, once per second for 40 seconds after a start it saw happen. If the prompt timed out anyway (for example, VKing was closed during that start), the VM stops in the UEFI shell: click into the VM screen, type `reset` and press Enter, then press any key when the prompt appears. Do not shut the VM down or force it off at that point: VKing treats the first shut-off after the install began as the end of setup and deletes the answer disc.
+- **No virtio-win ISO:** Windows Setup has no VirtIO drivers, so the disk uses SATA and the network card uses Intel e1000e. Both work out of the box but are slower than VirtIO; the VM details show this as a fallback note. Pick a [virtio-win ISO](https://github.com/virtio-win/virtio-win-pkg-scripts) in the wizard to get VirtIO and the guest tools installed automatically.
+- **Language:** the Windows display language comes from the installer ISO's volume label (e.g. `CCCOMA_X64FRE_DE-DE_DV9` → German). If the label has no language, VKing uses the host's `LC_ALL`/`LANG`, then `en-US`. Keyboard and region always follow the host locale; the time zone follows the host's.
+- **The answer disc contains the account password** (in plain text, as Windows Setup requires) until the VM first shuts down after installing. VKing then detaches and deletes it. The file is created with mode `0600`, so only root and QEMU can read it. If VKing reports that it could not delete the disc, delete it yourself, e.g.:
+
+```bash
+sudo rm /var/lib/libvirt/images/<vm-name>-autounattend.iso
+```
+
+- **Retry from scratch:** delete the VM (including its disk) in VKing and create it again. Deleting the VM also deletes its answer disc; if VKing cannot, it keeps the VM and tells you the path to delete by hand. An install interrupted by a shut-off counts as finished: the answer disc is removed, and you can finish the setup by hand in the VM.

@@ -1,5 +1,8 @@
 use std::path::PathBuf;
 
+pub use crate::auto_install::{AutoInstallInfo, AutoInstallState};
+pub use crate::win_unattend::WindowsEdition;
+
 /// High-level VM power state. Always rendered with an icon, word, and status colour.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum VmState {
@@ -93,6 +96,8 @@ pub struct VmSummary {
     pub graphics: Vec<GraphicsKind>,
     pub disk_paths: Vec<PathBuf>,
     pub fallback_notes: Vec<String>,
+    /// Automatic Windows install progress from `<vking:auto-install>` metadata, if any.
+    pub auto_install: Option<AutoInstallInfo>,
 }
 
 /// Live performance metrics for one VM collected via `virConnectGetAllDomainStats`.
@@ -207,6 +212,8 @@ pub struct CreateVmSpec {
     pub enable_venus_experimental: bool,
     pub rendernode: Option<String>,
     pub start_immediately: bool,
+    /// Windows 11 only: install unattended with this edition (account asked on first start).
+    pub auto_install: Option<WindowsEdition>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
