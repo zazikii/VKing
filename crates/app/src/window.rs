@@ -2,7 +2,7 @@
 //! visibility-gated stats, keyboard shortcuts, and tab host for Screen / Edit / Snapshots.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -15,6 +15,10 @@ use gtk4::{
     StackTransitionType, gdk, glib,
 };
 use tracing::{info, warn};
+use vmui_core::auto_install::{
+    AutoInstallAction, AutoInstallState, finish_auto_install, mark_installing,
+    plan_auto_install_actions, prepare_auto_install, send_boot_keypresses,
+};
 use vmui_core::capabilities::{
     DEFAULT_STORAGE_DIR, GrantedAcl, check_qemu_acl_eligibility, detect_render_nodes,
     extract_permission_denied_path, grant_qemu_file_read_acl, load_persisted_acl_grants,
@@ -76,6 +80,8 @@ struct AppState {
     connection_error: Option<String>,
     granted_acls: HashMap<String, Vec<GrantedAcl>>,
     clipboard_enabled_vms: BTreeSet<String>,
+    /// VMs with an automatic-install transition running on a worker thread.
+    auto_install_inflight: HashSet<String>,
 }
 
 impl AppState {
@@ -144,6 +150,7 @@ pub fn build_main_window(
         connection_error: None,
         granted_acls: load_persisted_acl_grants(),
         clipboard_enabled_vms: load_clipboard_enabled_uuids(),
+        auto_install_inflight: HashSet::new(),
     }));
 
     let outer = GtkBox::new(Orientation::Vertical, 0);
@@ -701,10 +708,32 @@ pub fn build_main_window(
 
             // Fallback / Windows 3D notices
             clear_box(&det.notes_box);
-            if vm.fallback_notes.is_empty() {
+            let auto_status = vm.auto_install.as_ref().map(|a| match a.state {
+                AutoInstallState::Pending => {
+                    "Automatic install: waiting for account — press Start to enter it."
+                }
+                AutoInstallState::Ready => {
+                    "Automatic install: ready — Windows installs on next start."
+                }
+                AutoInstallState::Installing => {
+                    "Automatic install: installing — the answer-file disc is removed when the \
+                     VM shuts down."
+                }
+            });
+            if vm.fallback_notes.is_empty() && auto_status.is_none() {
                 det.notes_box.set_visible(false);
             } else {
                 det.notes_box.set_visible(true);
+                if let Some(text) = auto_status {
+                    let lbl = Label::new(Some(text));
+                    lbl.add_css_class("info-banner");
+                    lbl.set_halign(Align::Fill);
+                    lbl.set_xalign(0.0);
+                    lbl.set_wrap(true);
+                    lbl.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
+                    lbl.set_width_chars(0);
+                    det.notes_box.append(&lbl);
+                }
                 for note in &vm.fallback_notes {
                     let lbl = Label::new(Some(note));
                     lbl.add_css_class("warn-banner");
@@ -1188,18 +1217,76 @@ pub fn build_main_window(
         )
     };
 
+    // Automatic Windows install: ask for the account, build + attach the answer disc off the
+    // UI thread, then start through `run_vm_action` so start-failure recovery keeps working.
+    let begin_auto_install: Rc<dyn Fn(String, String)> = {
+        let win_weak = window.downgrade();
+        let st = Rc::clone(&state);
+        let run = Rc::clone(&run_vm_action);
+        let err_cb = Rc::clone(&show_error);
+        Rc::new(move |uuid: String, vm_name: String| {
+            let Some(win) = win_weak.upgrade() else {
+                return;
+            };
+            let Some(backend) = st.borrow().backend.clone() else {
+                err_cb("Not connected to libvirt yet.".into());
+                return;
+            };
+            let st = Rc::clone(&st);
+            let run = Rc::clone(&run);
+            let err_cb = Rc::clone(&err_cb);
+            crate::account_dialog::open_windows_account_dialog(&win, &vm_name, move |account| {
+                let (tx, rx) = async_channel::bounded(1);
+                let backend_bg = Arc::clone(&backend);
+                let uuid_bg = uuid.clone();
+                std::thread::spawn(move || {
+                    let res = prepare_auto_install(backend_bg.as_ref(), &uuid_bg, account);
+                    let _ = tx.send_blocking(res);
+                });
+                let st = Rc::clone(&st);
+                let run = Rc::clone(&run);
+                let err_cb = Rc::clone(&err_cb);
+                let uuid = uuid.clone();
+                glib::spawn_future_local(async move {
+                    match rx.recv().await {
+                        Ok(Ok(_media)) => {
+                            st.borrow_mut().selected_uuid = Some(uuid);
+                            run(|b, id| b.start_vm(id), true);
+                        }
+                        Ok(Err(e)) => err_cb(format!(
+                            "Could not prepare the automatic Windows install: {e}"
+                        )),
+                        Err(_) => {}
+                    }
+                });
+            });
+        })
+    };
+
     // Wire power controls
     {
         let st = Rc::clone(&state);
         let run = Rc::clone(&run_vm_action);
+        let begin = Rc::clone(&begin_auto_install);
         details.start_btn.connect_clicked(move |_| {
-            let is_paused = st
-                .borrow()
-                .selected_vm()
-                .map(|v| v.state == VmState::Paused)
-                .unwrap_or(false);
+            let (is_paused, awaiting_account) = {
+                let s = st.borrow();
+                let vm = s.selected_vm();
+                (
+                    vm.is_some_and(|v| v.state == VmState::Paused),
+                    vm.filter(|v| {
+                        !v.state.is_active()
+                            && v.auto_install
+                                .as_ref()
+                                .is_some_and(|a| a.state == AutoInstallState::Pending)
+                    })
+                    .map(|v| (v.uuid.clone(), v.name.clone())),
+                )
+            };
             if is_paused {
                 run(|b, id| b.resume_vm(id), true);
+            } else if let Some((uuid, name)) = awaiting_account {
+                begin(uuid, name);
             } else {
                 run(|b, id| b.start_vm(id), true);
             }
@@ -1354,12 +1441,17 @@ pub fn build_main_window(
             let err_sel = Rc::clone(&err_cb);
             let rec_sel = Rc::clone(&rec_cb);
             let backend_after = Arc::clone(&backend);
+            let begin = Rc::clone(&begin_auto_install);
             crate::create_wizard::open_create_vm_wizard(
                 &win,
                 backend,
                 &defaults,
-                move |new_uuid, start_error| {
+                move |new_uuid, start_error, account_prompt| {
                     st_sel.borrow_mut().selected_uuid = Some(new_uuid.clone());
+                    if let Some(vm_name) = account_prompt {
+                        begin(new_uuid, vm_name);
+                        return;
+                    }
                     if let Some(err) = start_error {
                         let base_msg = format!("VM created, but failed to start: {err}");
                         if extract_permission_denied_path(&err).is_some() {
@@ -1654,13 +1746,22 @@ pub fn build_main_window(
         }
 
         let mut logged_startup = false;
+        let mut have_prev_list = false;
         let events = backend.events();
         while let Ok(ev) = events.recv().await {
             let ui_start = Instant::now();
             match ev {
                 BackendEvent::DomainListUpdated(vms) => {
                     let count = vms.len();
+                    let actions = {
+                        let s = st_async.borrow();
+                        plan_auto_install_actions(have_prev_list.then_some(s.vms.as_slice()), &vms)
+                    };
+                    have_prev_list = true;
                     st_async.borrow_mut().vms = vms;
+                    for action in actions {
+                        run_auto_install_action(&backend, &st_async, &err_async, action);
+                    }
                     ref_sb();
                     if !logged_startup {
                         logged_startup = true;
@@ -1774,6 +1875,54 @@ fn current_rss_mb() -> f64 {
     {
         0.0
     }
+}
+
+/// Run one automatic-install transition on a worker thread (deduplicated per VM). Boot key
+/// presses continue after the transition is recorded, so the VM is not held in flight for them.
+fn run_auto_install_action(
+    backend: &Arc<dyn Backend>,
+    state: &Rc<RefCell<AppState>>,
+    show_error: &Rc<dyn Fn(String)>,
+    action: AutoInstallAction,
+) {
+    let uuid = match &action {
+        AutoInstallAction::MarkInstalling { uuid, .. } | AutoInstallAction::Finish { uuid } => {
+            uuid.clone()
+        }
+    };
+    if !state
+        .borrow_mut()
+        .auto_install_inflight
+        .insert(uuid.clone())
+    {
+        return;
+    }
+    let backend_bg = Arc::clone(backend);
+    let (tx, rx) = async_channel::bounded(1);
+    std::thread::spawn(move || match action {
+        AutoInstallAction::MarkInstalling {
+            uuid,
+            send_boot_keys,
+        } => {
+            let _ = tx.send_blocking(mark_installing(backend_bg.as_ref(), &uuid));
+            if send_boot_keys {
+                send_boot_keypresses(backend_bg.as_ref(), &uuid);
+            }
+        }
+        AutoInstallAction::Finish { uuid } => {
+            let _ = tx.send_blocking(finish_auto_install(backend_bg.as_ref(), &uuid));
+        }
+    });
+    let st = Rc::clone(state);
+    let err_cb = Rc::clone(show_error);
+    glib::spawn_future_local(async move {
+        if let Ok(res) = rx.recv().await {
+            st.borrow_mut().auto_install_inflight.remove(&uuid);
+            if let Err(e) = res {
+                err_cb(format!("Automatic Windows install: {e}"));
+            }
+        }
+    });
 }
 
 fn clear_box(container: &GtkBox) {
