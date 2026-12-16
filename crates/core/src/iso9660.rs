@@ -159,8 +159,8 @@ fn put_text(field: &mut [u8], text: &str, kind: VolumeKind) {
             field[..n].copy_from_slice(&bytes[..n]);
         }
         VolumeKind::Joliet => {
-            for pair in field.chunks_exact_mut(2) {
-                pair.copy_from_slice(&[0x00, 0x20]);
+            for pair in field.as_chunks_mut::<2>().0 {
+                *pair = [0x00, 0x20];
             }
             for (i, unit) in text.encode_utf16().take(field.len() / 2).enumerate() {
                 field[i * 2..i * 2 + 2].copy_from_slice(&unit.to_be_bytes());
@@ -276,8 +276,10 @@ mod tests {
             if !is_dir && !(name_len == 1 && (name[0] == 0 || name[0] == 1)) {
                 let name = if joliet {
                     let units: Vec<u16> = name
-                        .chunks_exact(2)
-                        .map(|c| u16::from_be_bytes([c[0], c[1]]))
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|c| u16::from_be_bytes(*c))
                         .collect();
                     String::from_utf16(&units).ok()?
                 } else {
