@@ -11,6 +11,8 @@ set -euo pipefail
 # Application display name and binary name kept in one place.
 readonly APP_NAME="VKing"
 readonly BIN_NAME="vking"
+# Desktop entry id must equal the GTK application id so Wayland compositors find the icon.
+readonly APP_ID="dev.zaziki.vking"
 readonly MIN_RUST_MINOR=92
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
@@ -528,18 +530,20 @@ install_desktop_entry() {
         log "Installed icon: ${icon_dir}/${BIN_NAME}.png"
     fi
 
-    cat > "${app_dir}/${BIN_NAME}.desktop" <<EOF
+    rm -f "${app_dir}/${BIN_NAME}.desktop"  # older installs used this name; it did not match the app id
+    cat > "${app_dir}/${APP_ID}.desktop" <<EOF
 [Desktop Entry]
 Type=Application
 Name=${APP_NAME}
 Comment=Fast native KVM/QEMU virtual machine manager
 Exec=${bin_path}
 Icon=${BIN_NAME}
+StartupWMClass=${APP_ID}
 Terminal=false
 Categories=System;Emulator;
 StartupNotify=true
 EOF
-    log "Installed desktop entry: ${app_dir}/${BIN_NAME}.desktop"
+    log "Installed desktop entry: ${app_dir}/${APP_ID}.desktop"
 }
 
 build_and_install() {

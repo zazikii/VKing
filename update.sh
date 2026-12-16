@@ -7,6 +7,8 @@ set -euo pipefail
 
 readonly APP_NAME="VKing"
 readonly BIN_NAME="vking"
+# Desktop entry id must equal the GTK application id so Wayland compositors find the icon.
+readonly APP_ID="dev.zaziki.vking"
 readonly DEFAULT_REMOTE_URL="https://github.com/zazikii/VKing.git"
 readonly DEFAULT_BRANCH="main"
 
@@ -188,13 +190,15 @@ mkdir -p "${ICON_DIR}" "${APP_DIR}"
 if [[ -f "${ICON_SRC}" ]]; then
     install -Dm644 "${ICON_SRC}" "${ICON_DIR}/${BIN_NAME}.png"
 fi
-cat > "${APP_DIR}/${BIN_NAME}.desktop" <<EOF
+rm -f "${APP_DIR}/${BIN_NAME}.desktop"  # older installs used this name; it did not match the app id
+cat > "${APP_DIR}/${APP_ID}.desktop" <<EOF
 [Desktop Entry]
 Type=Application
 Name=${APP_NAME}
 Comment=Fast native KVM/QEMU virtual machine manager
 Exec=${INSTALL_DIR}/${BIN_NAME}
 Icon=${BIN_NAME}
+StartupWMClass=${APP_ID}
 Terminal=false
 Categories=System;Emulator;
 StartupNotify=true

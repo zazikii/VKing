@@ -87,6 +87,9 @@ fn main() {
 
     app.connect_startup(|_| {
         theme::apply_zaziki_theme();
+        // Icon installed by setup.sh/update.sh into the hicolor theme; compositors that support
+        // per-window icons use it directly, the rest match the `dev.zaziki.vking.desktop` entry.
+        gtk4::Window::set_default_icon_name("vking");
     });
 
     let uri = opts.uri;
