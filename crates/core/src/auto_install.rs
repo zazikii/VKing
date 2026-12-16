@@ -422,15 +422,21 @@ pub fn finish_auto_install(backend: &dyn Backend, uuid: &str) -> CoreResult<()> 
     }
     define_validated(backend, &patched)?;
     if let Some(media) = &info.media {
-        backend.delete_volume(media).map_err(|_| {
-            CoreError::Other(format!(
-                "Could not delete the Windows answer-file disc at {}. Delete it manually: \
-                 it contains the account password.",
-                media.display()
-            ))
+        backend.delete_volume(media).map_err(|e| {
+            tracing::warn!(uuid, "answer disc not deleted: {e}");
+            CoreError::Other(answer_disc_delete_message(media))
         })?;
     }
     Ok(())
+}
+
+/// User-facing message when the password-bearing answer disc could not be deleted.
+pub(crate) fn answer_disc_delete_message(media: &Path) -> String {
+    format!(
+        "Could not delete the Windows answer-file disc at {}. Delete it manually: it contains \
+         the account password.",
+        media.display()
+    )
 }
 
 /// Press Enter once per second for [`BOOT_KEY_WINDOW_SECS`] so the Windows installer's UEFI
@@ -510,6 +516,84 @@ mod libvirt_tests {
         let err = prepare_auto_install(backend.as_ref(), &uuid, account).unwrap_err();
         assert!(err.to_string().contains("not waiting"), "{err}");
         cleanup(&backend, &uuid);
+    }
+
+    fn temp_path(tag: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("vking-test-{}-{tag}", std::process::id()))
+    }
+
+    #[test]
+    fn delete_volume_never_reports_a_present_file_as_deleted() {
+        let backend = LibvirtBackend::connect("test:///default").expect("connect");
+        let path = temp_path("stray-autounattend.iso");
+        std::fs::write(&path, b"password").unwrap();
+        let res = backend.delete_volume(&path);
+        let still_there = path.exists();
+        let _ = std::fs::remove_file(&path);
+        assert!(
+            still_there,
+            "VKing must not delete files libvirt does not manage"
+        );
+        assert!(
+            res.is_err(),
+            "a file that still exists must not count as deleted"
+        );
+    }
+
+    #[test]
+    fn deleting_vm_deletes_its_answer_media() {
+        let backend = LibvirtBackend::connect("test:///default").expect("connect");
+        let conn = virt::connect::Connect::open(Some("test:///default")).expect("conn");
+        let pool = conn
+            .lookup_storage_pool_by_name("default-pool")
+            .expect("test pool");
+        let vol = virt::storage_vol::StorageVol::create_xml(
+            &pool,
+            "<volume><name>vking-test-ai-del-autounattend.iso</name><capacity>4096</capacity></volume>",
+            0,
+        )
+        .expect("create volume");
+        let media = vol.path().expect("volume path");
+        let uuid = define(
+            &backend,
+            "vking-test-ai-del",
+            &format!(
+                "<vking:auto-install xmlns:vking='{AUTO_INSTALL_NS}' state='ready' edition='pro' media='{media}'/>"
+            ),
+            "",
+        );
+        backend
+            .delete_vm(&uuid, DeleteOptions::default())
+            .expect("delete VM");
+        assert!(
+            conn.lookup_storage_vol_by_path(&media).is_err(),
+            "answer disc must be gone with the VM"
+        );
+    }
+
+    #[test]
+    fn deleting_vm_stops_when_its_answer_media_cannot_be_deleted() {
+        let backend = LibvirtBackend::connect("test:///default").expect("connect");
+        let path = temp_path("undeletable-autounattend.iso");
+        std::fs::write(&path, b"password").unwrap();
+        let uuid = define(
+            &backend,
+            "vking-test-ai-del-fail",
+            &format!(
+                "<vking:auto-install xmlns:vking='{AUTO_INSTALL_NS}' state='installing' edition='pro' media='{}'/>",
+                path.display()
+            ),
+            "",
+        );
+        let err = backend
+            .delete_vm(&uuid, DeleteOptions::default())
+            .expect_err("must not drop the VM that tracks the disc");
+        assert!(err.to_string().contains("answer-file disc"), "{err}");
+        assert!(backend.get_vm_xml(&uuid, true).is_ok(), "VM still defined");
+        std::fs::remove_file(&path).unwrap();
+        backend
+            .delete_vm(&uuid, DeleteOptions::default())
+            .expect("delete once the disc is gone");
     }
 
     #[test]
@@ -714,5 +798,195 @@ mod tests {
             vm("e", VmState::ShutOff, None),
         ];
         assert_eq!(plan_auto_install_actions(None, &next), []);
+    }
+}
+
+#[cfg(test)]
+mod prepare_tests {
+    use std::sync::Mutex;
+
+    use super::*;
+    use crate::backend::{BackendEvent, DeleteOptions, GraphicsStream};
+    use crate::model::{SnapshotInfo, UsbHostDevice, VmState, VmSummary};
+
+    const PASSWORD: &str = "S3cret-pw!";
+
+    /// Records what `prepare_auto_install` uploads, defines and deletes.
+    struct FakeBackend {
+        xml: String,
+        fail_define: bool,
+        uploads: Mutex<Vec<(PathBuf, String, Vec<u8>)>>,
+        defined: Mutex<Vec<String>>,
+        deleted: Mutex<Vec<PathBuf>>,
+    }
+
+    impl FakeBackend {
+        fn new(fail_define: bool) -> Self {
+            Self {
+                xml: format!(
+                    "<domain type='kvm'>\n  <name>win-fake</name>\n  <metadata>\n    <vking:auto-install xmlns:vking='{AUTO_INSTALL_NS}' state='pending' edition='pro'/>\n  </metadata>\n  <devices>\n    <disk type='file' device='disk'>\n      <driver name='qemu' type='qcow2'/>\n      <source file='/pool/win-fake.qcow2'/>\n      <target dev='vda' bus='virtio'/>\n      <boot order='1'/>\n    </disk>\n    <disk type='file' device='cdrom'>\n      <source file='/nonexistent/Win11.iso'/>\n      <target dev='sda' bus='sata'/>\n      <readonly/>\n      <boot order='2'/>\n    </disk>\n  </devices>\n</domain>\n"
+                ),
+                fail_define,
+                uploads: Mutex::default(),
+                defined: Mutex::default(),
+                deleted: Mutex::default(),
+            }
+        }
+    }
+
+    impl Backend for FakeBackend {
+        fn events(&self) -> async_channel::Receiver<BackendEvent> {
+            unimplemented!()
+        }
+        fn set_stats_visible(&self, _: bool) {}
+        fn list_vms(&self) -> CoreResult<Vec<VmSummary>> {
+            unimplemented!()
+        }
+        fn get_vm_xml(&self, _: &str, _: bool) -> CoreResult<String> {
+            Ok(self.xml.clone())
+        }
+        fn define_vm_xml(&self, xml: &str, _: bool) -> CoreResult<VmSummary> {
+            if self.fail_define {
+                return Err(CoreError::Other("define failed".into()));
+            }
+            self.defined.lock().unwrap().push(xml.to_string());
+            Ok(VmSummary {
+                uuid: "fake".into(),
+                name: "win-fake".into(),
+                state: VmState::ShutOff,
+                vcpus: 1,
+                memory_mib: 1,
+                persistent: true,
+                has_managed_save: false,
+                is_windows_hint: true,
+                has_3d_accel: false,
+                graphics: Vec::new(),
+                disk_paths: Vec::new(),
+                fallback_notes: Vec::new(),
+                auto_install: None,
+            })
+        }
+        fn start_vm(&self, _: &str) -> CoreResult<()> {
+            unimplemented!()
+        }
+        fn shutdown_vm(&self, _: &str) -> CoreResult<()> {
+            unimplemented!()
+        }
+        fn reboot_vm(&self, _: &str) -> CoreResult<()> {
+            unimplemented!()
+        }
+        fn pause_vm(&self, _: &str) -> CoreResult<()> {
+            unimplemented!()
+        }
+        fn resume_vm(&self, _: &str) -> CoreResult<()> {
+            unimplemented!()
+        }
+        fn save_vm_state(&self, _: &str) -> CoreResult<()> {
+            unimplemented!()
+        }
+        fn force_off_vm(&self, _: &str) -> CoreResult<()> {
+            unimplemented!()
+        }
+        fn delete_vm(&self, _: &str, _: DeleteOptions) -> CoreResult<()> {
+            unimplemented!()
+        }
+        fn open_graphics(&self, _: &str) -> CoreResult<GraphicsStream> {
+            unimplemented!()
+        }
+        fn list_snapshots(&self, _: &str) -> CoreResult<Vec<SnapshotInfo>> {
+            unimplemented!()
+        }
+        fn create_snapshot(&self, _: &str, _: &str, _: &str) -> CoreResult<()> {
+            unimplemented!()
+        }
+        fn restore_snapshot(&self, _: &str, _: &str) -> CoreResult<()> {
+            unimplemented!()
+        }
+        fn delete_snapshot(&self, _: &str, _: &str) -> CoreResult<()> {
+            unimplemented!()
+        }
+        fn list_host_usb_devices(&self) -> CoreResult<Vec<UsbHostDevice>> {
+            unimplemented!()
+        }
+        fn list_networks(&self) -> CoreResult<Vec<String>> {
+            unimplemented!()
+        }
+        fn create_qcow2_volume(&self, _: &Path, _: &str, _: u64) -> CoreResult<PathBuf> {
+            unimplemented!()
+        }
+        fn domain_capabilities_xml(&self) -> CoreResult<String> {
+            unimplemented!()
+        }
+        fn upload_volume(
+            &self,
+            pool_dir: &Path,
+            filename: &str,
+            data: Vec<u8>,
+        ) -> CoreResult<PathBuf> {
+            self.uploads
+                .lock()
+                .unwrap()
+                .push((pool_dir.to_path_buf(), filename.to_string(), data));
+            Ok(pool_dir.join(filename))
+        }
+        fn delete_volume(&self, path: &Path) -> CoreResult<()> {
+            self.deleted.lock().unwrap().push(path.to_path_buf());
+            Ok(())
+        }
+        fn send_key(&self, _: &str, _: Vec<u32>) -> CoreResult<()> {
+            unimplemented!()
+        }
+        fn set_metadata_element(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: Option<String>,
+        ) -> CoreResult<()> {
+            unimplemented!()
+        }
+    }
+
+    fn account() -> WindowsAccount {
+        crate::win_unattend::validate_account("alex", PASSWORD, PASSWORD).unwrap()
+    }
+
+    #[test]
+    fn prepare_uploads_attaches_and_marks_ready() {
+        let fake = FakeBackend::new(false);
+        let media = prepare_auto_install(&fake, "fake", account()).expect("prepare");
+        assert_eq!(media, Path::new("/pool/win-fake-autounattend.iso"));
+
+        let uploads = fake.uploads.lock().unwrap();
+        assert_eq!(uploads.len(), 1);
+        let (pool_dir, filename, iso) = &uploads[0];
+        assert_eq!(pool_dir, Path::new("/pool"));
+        assert_eq!(filename, "win-fake-autounattend.iso");
+        let iso_text = String::from_utf8_lossy(iso);
+        assert!(iso_text.contains("<Name>alex</Name>"));
+        assert!(
+            iso_text.contains("vioscsi"),
+            "virtio drivers for a virtio disk"
+        );
+
+        let defined = fake.defined.lock().unwrap();
+        assert_eq!(defined.len(), 1);
+        let info = parse_auto_install(&defined[0]).expect("metadata");
+        assert_eq!(info.state, AutoInstallState::Ready);
+        assert_eq!(info.media.as_deref(), Some(media.as_path()));
+        assert!(defined[0].contains("<source file='/pool/win-fake-autounattend.iso'/>"));
+        assert!(!defined[0].contains(PASSWORD), "password only on the disc");
+        assert!(fake.deleted.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn prepare_deletes_uploaded_media_when_define_fails() {
+        let fake = FakeBackend::new(true);
+        let err = prepare_auto_install(&fake, "fake", account()).expect_err("define fails");
+        assert!(!err.to_string().contains(PASSWORD));
+        assert_eq!(
+            *fake.deleted.lock().unwrap(),
+            [PathBuf::from("/pool/win-fake-autounattend.iso")]
+        );
     }
 }

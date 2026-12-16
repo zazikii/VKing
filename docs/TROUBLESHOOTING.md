@@ -110,4 +110,4 @@ New Windows 11 VMs install unattended when **Install Windows automatically** is 
 sudo rm /var/lib/libvirt/images/<vm-name>-autounattend.iso
 ```
 
-- **Retry from scratch:** delete the VM (including its disk) in VKing and create it again. An install interrupted by a shut-off counts as finished: the answer disc is removed, and you can finish the setup by hand in the VM.
+- **Retry from scratch:** delete the VM (including its disk) in VKing and create it again. Deleting the VM also deletes its answer disc; if VKing cannot, it keeps the VM and tells you the path to delete by hand. An install interrupted by a shut-off counts as finished: the answer disc is removed, and you can finish the setup by hand in the VM.

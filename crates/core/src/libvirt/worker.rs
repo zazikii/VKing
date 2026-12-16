@@ -804,8 +804,24 @@ fn summarize_domain(dom: &Domain) -> CoreResult<VmSummary> {
 
 fn delete_domain_impl(conn: &Connect, uuid: &str, opts: &DeleteOptions) -> CoreResult<()> {
     let dom = lookup_domain(conn, uuid)?;
+    // The automatic-install answer disc holds the account password and is not one of the
+    // VM's disks: always delete it, and keep the VM (which tracks it) if that fails.
+    let answer_media = dom
+        .xml_desc(sys::VIR_DOMAIN_XML_INACTIVE)
+        .ok()
+        .and_then(|xml| crate::auto_install::parse_auto_install(&xml))
+        .and_then(|info| info.media);
     if dom.is_active().unwrap_or(false) {
         dom.destroy()?;
+    }
+    if let Some(media) = &answer_media
+        && let Err(e) = delete_volume_impl(conn, media)
+    {
+        warn!(uuid, "answer disc not deleted: {e}");
+        return Err(CoreError::Other(format!(
+            "{} Then delete the VM again.",
+            crate::auto_install::answer_disc_delete_message(media)
+        )));
     }
 
     let undefine_flags = sys::VIR_DOMAIN_UNDEFINE_MANAGED_SAVE
@@ -1275,7 +1291,19 @@ fn delete_volume_impl(conn: &Connect, path: &Path) -> CoreResult<()> {
     });
     match vol {
         Ok(vol) => vol.delete(0).map_err(CoreError::from),
-        Err(_) => Ok(()),
+        // Never unlink the file ourselves: the path comes from domain XML. Report success only
+        // when nothing is left behind, so a password-bearing disc is never silently kept.
+        Err(_) => match path.try_exists() {
+            Ok(false) => Ok(()),
+            Ok(true) => Err(CoreError::Other(format!(
+                "libvirt does not manage {} as a storage volume",
+                path.display()
+            ))),
+            Err(e) => Err(CoreError::Other(format!(
+                "could not check {}: {e}",
+                path.display()
+            ))),
+        },
     }
 }
 
