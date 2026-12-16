@@ -245,6 +245,7 @@ Built with `cargo build --release --bin vking` (LTO thin, stripped binary: **4.3
 | Start to usable VM list | `< 300 ms` | **199.6 ms** median (191.0 – 249.5 ms) | Run `./scripts/bench.sh` | Run `./scripts/bench.sh` |
 | Memory (no VM screen open) | `< 150 MB` | **109.1 MB** median RSS (108.9 – 109.6 MB) | Run `./scripts/bench.sh` | Run `./scripts/bench.sh` |
 | Idle CPU (window hidden) | `~ 0%` | Worker sleeps in blocking `recv()` | Run `./scripts/bench.sh` | Run `./scripts/bench.sh` |
+| Idle CPU (window open) | `< 0.5%` of one core | Run `vking --bench-idle` | **0.05%** (1 running test VM), **0.03%** (no VMs), KDE Plasma Wayland 120 Hz | — |
 | UI thread max callback | `< 8 ms` | **0 stalls > 8 ms** (runtime watchdog) | Verified live via watchdog | — |
 | VM screen (DMABUF) | Monitor Hz, 0 CPU copy | Linux-only (`GdkDmabufTexture`) | Run `step0-probe` / VKing on Mesa GPU | SPICE/VNC baseline |
 

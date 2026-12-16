@@ -39,7 +39,16 @@ VKing avoids this completely in [`crates/core/src/libvirt/events.rs`](../crates/
 
 - All VM metrics (CPU %, RSS/usable RAM, disk read/write bytes, network RX/TX bytes) are collected in a single `virConnectGetAllDomainStats` call once per second, computing per-VM rates from deltas against the previous sample.
 - The GTK window tracks visibility (`is_visible()` / mapped state) and notifies the worker via `set_stats_visible(bool)`.
-- When the window is hidden or minimized, the worker thread stops ticking and sleeps in a blocking channel `recv()` — producing ~0% idle CPU while still receiving instant lifecycle events.
+- [`StatsSchedule`](../crates/core/src/libvirt/stats_schedule.rs) ticks only while the window is visible **and** at least one VM is active. Otherwise (window hidden or minimized, or no VM running) the worker thread sleeps in a blocking channel `recv()`, producing ~0% idle CPU while still receiving instant lifecycle events.
+- When the last active VM stops, the worker resets its rate history and sends one empty snapshot, so a stopped VM never keeps its last numbers.
+- On the UI side a stats tick updates only the metric labels in the VM list and the details panel; list structure, status pills, buttons and notes refresh only on domain-list, selection and filter changes.
+
+## Idle Rendering
+
+- GTK redraws the window every display frame for as long as any CSS animation runs. The only decorative animation (the empty-state float) therefore runs twice and stops; `.reduced-motion` disables it entirely.
+- The logo is decoded with GTK's own PNG loader (`gdk::Texture::from_bytes`), not gdk-pixbuf, which would start a sandboxed glycin loader process for the app's lifetime.
+- SHM and copy (VNC) screen updates only mark the frame dirty; the texture is built once per drawn frame in `VmPaintable::snapshot` (`LazyFrame`), so several guest updates between two frames cost one full-frame copy.
+- `vking --bench-idle` measures process CPU over 10 s with the window open (after an 8 s settle) and prints `BENCH idle_cpu_percent=… rss_mb=… seconds=10`.
 
 ## Surgical XML Editing
 
