@@ -1525,6 +1525,7 @@ pub fn build_main_window(
     let open_settings: Rc<dyn Fn()> = {
         let win_weak = window.downgrade();
         let settings_dlg = Rc::clone(&settings_state);
+        let st_dlg = Rc::clone(&state);
         let uri_dlg = uri.clone();
         let setup_cb = Rc::clone(&open_setup);
         let keys_cb = Rc::clone(&open_shortcuts);
@@ -1537,6 +1538,7 @@ pub fn build_main_window(
             crate::settings_dialog::open_settings_dialog(
                 &win,
                 Rc::clone(&settings_dlg),
+                st_dlg.borrow().backend.clone(),
                 uri_dlg.clone(),
                 Rc::clone(&setup_cb),
                 Rc::clone(&keys_cb),

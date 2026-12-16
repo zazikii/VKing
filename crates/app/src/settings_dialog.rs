@@ -5,6 +5,7 @@ use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::process::Command;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use gtk4::prelude::*;
 use gtk4::{
@@ -15,8 +16,9 @@ use gtk4::{
 use vmui_core::settings::{
     AppSettings, default_managed_repo_dir, detect_repo_dir, save_settings, settings_file_path,
 };
+use vmui_core::storage::{StorageContext, check_storage_dir};
 use vmui_core::updater::{UpdateOutcome, UpdateStatus, check_for_updates, run_in_app_update};
-use vmui_core::{APP_NAME, APP_REPO_BRANCH, APP_REPO_URL, APP_VERSION};
+use vmui_core::{APP_NAME, APP_REPO_BRANCH, APP_REPO_URL, APP_VERSION, Backend};
 
 use crate::theme::bind_reduced_motion;
 
@@ -28,6 +30,7 @@ enum UpdateStreamMsg {
 pub fn open_settings_dialog(
     parent: &ApplicationWindow,
     settings_state: Rc<RefCell<AppSettings>>,
+    backend: Option<Arc<dyn Backend>>,
     uri: String,
     on_open_setup: Rc<dyn Fn()>,
     on_open_shortcuts: Rc<dyn Fn()>,
@@ -208,6 +211,14 @@ pub fn open_settings_dialog(
     storage_row.append(&storage_entry);
     storage_row.append(&storage_browse);
     defaults_card.append(&storage_row);
+    let storage_hint = Label::new(Some(
+        "New VMs put their disks here unless you pick another folder when creating one.",
+    ));
+    storage_hint.add_css_class("text-secondary");
+    storage_hint.set_halign(Align::Start);
+    storage_hint.set_wrap(true);
+    storage_hint.set_xalign(0.0);
+    defaults_card.append(&storage_hint);
 
     let res_row = GtkBox::new(Orientation::Horizontal, 16);
     let (vcpu_box, vcpu_spin) = labeled_spin(
@@ -393,26 +404,54 @@ pub fn open_settings_dialog(
         })
     };
 
-    // Wire Save Settings button
+    // Wire Save Settings button: a changed disk folder is checked first, off the UI thread.
     {
         let collect = Rc::clone(&collect_settings);
         let st = Rc::clone(&settings_state);
         let status_w = save_status_lbl.downgrade();
+        let save_w = save_btn.downgrade();
+        let uri = uri.clone();
         save_btn.connect_clicked(move |_| {
             let next = collect();
-            match save_settings(&next) {
-                Ok(()) => {
-                    *st.borrow_mut() = next;
-                    if let Some(l) = status_w.upgrade() {
-                        l.set_text("Settings saved.");
-                    }
-                }
-                Err(e) => {
-                    if let Some(l) = status_w.upgrade() {
-                        l.set_text(&format!("Failed to save settings: {e}"));
-                    }
-                }
+            if next.default_storage_dir == st.borrow().default_storage_dir {
+                store_settings(&st, next, &status_w);
+                return;
             }
+            if let Some(b) = save_w.upgrade() {
+                b.set_sensitive(false);
+            }
+            if let Some(l) = status_w.upgrade() {
+                l.set_text("Checking folder...");
+            }
+            let dir = next.default_storage_dir.clone();
+            let backend = backend.clone();
+            let uri = uri.clone();
+            let (tx, rx) = async_channel::bounded(1);
+            std::thread::spawn(move || {
+                let res = match backend {
+                    Some(b) => b.check_storage_dir(&dir, 0).map_err(|e| e.to_string()),
+                    None => check_storage_dir(&dir, 0, &StorageContext::for_uri(&uri, false))
+                        .map_err(|e| e.to_string()),
+                };
+                let _ = tx.send_blocking(res);
+            });
+            let st = Rc::clone(&st);
+            let status_w = status_w.clone();
+            let save_w = save_w.clone();
+            glib::spawn_future_local(async move {
+                let Ok(res) = rx.recv().await else { return };
+                if let Some(b) = save_w.upgrade() {
+                    b.set_sensitive(true);
+                }
+                match res {
+                    Ok(_) => store_settings(&st, next, &status_w),
+                    Err(e) => {
+                        if let Some(l) = status_w.upgrade() {
+                            l.set_text(&format!("Not saved: {e}"));
+                        }
+                    }
+                }
+            });
         });
     }
 
@@ -791,6 +830,26 @@ fn labeled_spin(title: &str, min: f64, max: f64, step: f64, val: f64) -> (GtkBox
     bx.append(&lbl);
     bx.append(&spin);
     (bx, spin)
+}
+
+fn store_settings(
+    state: &Rc<RefCell<AppSettings>>,
+    next: AppSettings,
+    status: &glib::WeakRef<Label>,
+) {
+    match save_settings(&next) {
+        Ok(()) => {
+            *state.borrow_mut() = next;
+            if let Some(l) = status.upgrade() {
+                l.set_text("Settings saved.");
+            }
+        }
+        Err(e) => {
+            if let Some(l) = status.upgrade() {
+                l.set_text(&format!("Failed to save settings: {e}"));
+            }
+        }
+    }
 }
 
 fn wire_folder_browse(btn: &Button, entry: &Entry, parent: &Window, title: &'static str) {

@@ -14,6 +14,7 @@ use gtk4::{
 };
 use vmui_core::capabilities::probe_host_capabilities;
 use vmui_core::settings::AppSettings;
+use vmui_core::storage::{GIB, StorageReport, format_gib};
 use vmui_core::vm_builder::build_new_vm_xml;
 use vmui_core::win_unattend::WindowsEdition;
 use vmui_core::{APP_NAME, Backend, CreateVmSpec, GuestOs, HostCapabilities};
@@ -254,30 +255,36 @@ pub fn open_create_vm_wizard(
         defaults.default_memory_mib.clamp(1024, 262_144) as f64,
     );
     let (disk_box, disk_spin) = labeled_spin("Disk (GiB)", 10.0, 4096.0, 5.0, 40.0);
-    let default_storage_dir = defaults.default_storage_dir.clone();
     res_grid.append(&vcpu_box);
     res_grid.append(&ram_box);
     res_grid.append(&disk_box);
     step2.append(&res_grid);
 
-    let btrfs_box = GtkBox::new(Orientation::Vertical, 6);
-    btrfs_box.add_css_class("warn-banner");
-    btrfs_box.set_visible(false);
-    let btrfs_lbl = Label::new(Some(
-        "/var/lib/libvirt/images is on btrfs with copy-on-write enabled.\n\
-         Trade-off: Disabling CoW makes VM disks much faster and prevents fragmentation, \
-         but btrfs will not verify data checksums for new images stored there.\n\
-         Run this command if you want to disable CoW before creating images:",
+    let folder_lbl = Label::new(Some("Disk folder"));
+    folder_lbl.add_css_class("heading-md");
+    folder_lbl.set_halign(Align::Start);
+    folder_lbl.set_margin_top(6);
+    step2.append(&folder_lbl);
+    let folder_row = GtkBox::new(Orientation::Horizontal, 8);
+    let folder_entry = Entry::builder()
+        .text(defaults.default_storage_dir.to_string_lossy().as_ref())
+        .hexpand(true)
+        .build();
+    let folder_browse = Button::with_label("Browse...");
+    folder_row.append(&folder_entry);
+    folder_row.append(&folder_browse);
+    step2.append(&folder_row);
+    let folder_hint = Label::new(Some(
+        "New disks go here, in a libvirt storage pool. Set the default in Settings.",
     ));
-    btrfs_lbl.set_wrap(true);
-    btrfs_lbl.set_xalign(0.0);
-    let btrfs_cmd = Label::new(Some("sudo chattr +C /var/lib/libvirt/images"));
-    btrfs_cmd.add_css_class("code-box");
-    btrfs_cmd.set_selectable(true);
-    btrfs_cmd.set_halign(Align::Start);
-    btrfs_box.append(&btrfs_lbl);
-    btrfs_box.append(&btrfs_cmd);
-    step2.append(&btrfs_box);
+    folder_hint.add_css_class("text-secondary");
+    folder_hint.set_halign(Align::Start);
+    folder_hint.set_wrap(true);
+    folder_hint.set_xalign(0.0);
+    step2.append(&folder_hint);
+
+    // Result of the step 2 folder check, shown on the review page.
+    let storage_report: Rc<RefCell<Option<StorageReport>>> = Rc::new(RefCell::new(None));
 
     stack.add_named(&step2, Some("step2"));
 
@@ -369,6 +376,20 @@ pub fn open_create_vm_wizard(
     review_lbl.set_xalign(0.0);
     step4.append(&review_lbl);
 
+    let btrfs_box = GtkBox::new(Orientation::Vertical, 6);
+    btrfs_box.add_css_class("warn-banner");
+    btrfs_box.set_visible(false);
+    let btrfs_lbl = Label::new(None);
+    btrfs_lbl.set_wrap(true);
+    btrfs_lbl.set_xalign(0.0);
+    let btrfs_cmd = Label::new(None);
+    btrfs_cmd.add_css_class("code-box");
+    btrfs_cmd.set_selectable(true);
+    btrfs_cmd.set_halign(Align::Start);
+    btrfs_box.append(&btrfs_lbl);
+    btrfs_box.append(&btrfs_cmd);
+    step4.append(&btrfs_box);
+
     let fallback_lbl = Label::new(None);
     fallback_lbl.add_css_class("warn-banner");
     fallback_lbl.set_wrap(true);
@@ -457,6 +478,24 @@ pub fn open_create_vm_wizard(
         });
     }
 
+    {
+        let dlg_w = dialog.downgrade();
+        let entry_w = folder_entry.downgrade();
+        folder_browse.connect_clicked(move |_| {
+            let Some(d) = dlg_w.upgrade() else { return };
+            let fd = FileDialog::builder().title("Select VM Disk Folder").build();
+            let entry_w = entry_w.clone();
+            fd.select_folder(Some(&d), gtk4::gio::Cancellable::NONE, move |res| {
+                if let Ok(file) = res
+                    && let Some(path) = file.path()
+                    && let Some(e) = entry_w.upgrade()
+                {
+                    e.set_text(&path.to_string_lossy());
+                }
+            });
+        });
+    }
+
     // OS selection updates Windows 11 defaults, 3D switch & Venus switch
     {
         let win_box_w = win_box.downgrade();
@@ -532,7 +571,6 @@ pub fn open_create_vm_wizard(
         let gpu_dd_w = gpu_dd.downgrade();
         let venus_w = venus_switch.downgrade();
         let os_dd_w = os_dd.downgrade();
-        let btrfs_w = btrfs_box.downgrade();
         let vcpu_w = vcpu_spin.downgrade();
         let gpu_paths_rc = Rc::clone(&gpu_paths);
         glib::spawn_future_local(async move {
@@ -543,9 +581,6 @@ pub fn open_create_vm_wizard(
                 let default_v = caps.host_cpus.clamp(1, 4);
                 v.set_range(1.0, f64::from(caps.host_cpus.max(1)));
                 v.set_value(f64::from(default_v));
-            }
-            if let Some(bb) = btrfs_w.upgrade() {
-                bb.set_visible(caps.storage_is_btrfs && caps.storage_btrfs_cow_enabled);
             }
             for node in &caps.render_nodes {
                 gpu_model.append(&format!(
@@ -617,7 +652,7 @@ pub fn open_create_vm_wizard(
         let gpu_dd = gpu_dd.clone();
         let gpu_paths = Rc::clone(&gpu_paths);
         let start_check = start_check.clone();
-        let caps_st = Rc::clone(&caps_state);
+        let folder_entry = folder_entry.clone();
         let auto_switch = auto_switch.clone();
         let edition_dd = edition_dd.clone();
 
@@ -633,15 +668,7 @@ pub fn open_create_vm_wizard(
                 .get(gpu_dd.selected() as usize)
                 .cloned()
                 .flatten();
-            let storage_dir = if !default_storage_dir.as_os_str().is_empty() {
-                default_storage_dir.clone()
-            } else {
-                caps_st
-                    .borrow()
-                    .as_ref()
-                    .map(|c| c.storage_dir.clone())
-                    .unwrap_or_else(|| PathBuf::from(vmui_core::capabilities::DEFAULT_STORAGE_DIR))
-            };
+            let storage_dir = PathBuf::from(folder_entry.text().trim());
             let enable_3d = os == GuestOs::Linux && accel3d_switch.is_active();
             CreateVmSpec {
                 name: name_entry.text().trim().to_string(),
@@ -678,6 +705,10 @@ pub fn open_create_vm_wizard(
         let err_w = err_lbl.downgrade();
         let build_spec = Rc::clone(&build_spec);
         let caps_st = Rc::clone(&caps_state);
+        let report_st = Rc::clone(&storage_report);
+        let btrfs_box_w = btrfs_box.downgrade();
+        let btrfs_lbl_w = btrfs_lbl.downgrade();
+        let btrfs_cmd_w = btrfs_cmd.downgrade();
 
         Rc::new(move |step: u8| {
             cur.set(step);
@@ -709,6 +740,27 @@ pub fn open_create_vm_wizard(
                     .clone()
                     .unwrap_or_else(|| probe_host_capabilities(None));
                 let preview_disk = spec.storage_dir.join(format!("{}.qcow2", spec.name));
+                let report = report_st.borrow().clone();
+                let free_text = match report.as_ref().and_then(|r| r.free_bytes) {
+                    Some(free) => format!("{} free", format_gib(free)),
+                    None => "free space unknown".to_string(),
+                };
+                let folder = spec.storage_dir.display().to_string();
+                if let Some(bb) = btrfs_box_w.upgrade() {
+                    bb.set_visible(report.as_ref().is_some_and(|r| r.btrfs_cow_enabled));
+                }
+                if let Some(l) = btrfs_lbl_w.upgrade() {
+                    l.set_text(&format!(
+                        "{folder} is on btrfs with copy-on-write enabled.\n\
+                         Trade-off: Disabling CoW makes VM disks much faster and prevents \
+                         fragmentation, but btrfs will not verify data checksums for new images \
+                         stored there.\n\
+                         Run this command if you want to disable CoW before creating images:"
+                    ));
+                }
+                if let Some(l) = btrfs_cmd_w.upgrade() {
+                    l.set_text(&format!("sudo chattr +C '{folder}'"));
+                }
                 let generated = build_new_vm_xml(&spec, &preview_disk, &caps);
                 let display_summary = if generated.xml.contains("<gl enable='yes'") {
                     "D-Bus P2P + GL/3D (DMABUF)"
@@ -724,6 +776,7 @@ pub fn open_create_vm_wizard(
                          ISO:      {}\n\
                          CPU/RAM:  {} vCPU (host-passthrough), {} MiB (memfd shared)\n\
                          Disk:     {} GiB qcow2 (virtio + dedicated iothread, cache=none, discard=unmap)\n\
+                         Folder:   {} ({})\n\
                          Network:  default (virtio, {} queue(s))\n\
                          Display:  {}\n\
                          Venus:    {}\n\
@@ -734,6 +787,8 @@ pub fn open_create_vm_wizard(
                         spec.vcpus,
                         spec.memory_mib,
                         spec.disk_size_gib,
+                        folder,
+                        free_text,
                         spec.vcpus.clamp(1, 8),
                         display_summary,
                         if spec.enable_venus_experimental {
@@ -790,6 +845,7 @@ pub fn open_create_vm_wizard(
         let next_w = next_btn.downgrade();
         let dlg_w = dialog.downgrade();
         let on_created = Rc::new(on_created);
+        let report_st = Rc::clone(&storage_report);
 
         next_btn.connect_clicked(move |_| {
             let step = cur.get();
@@ -819,7 +875,45 @@ pub fn open_create_vm_wizard(
                     }
                     return;
                 }
-                upd(3);
+                if let Some(nb) = next_w.upgrade() {
+                    nb.set_sensitive(false);
+                    nb.set_label("Checking...");
+                }
+                let backend_bg = Arc::clone(&backend);
+                let dir = spec.storage_dir.clone();
+                let needed = spec.disk_size_gib.saturating_mul(GIB);
+                let (tx, rx) = async_channel::bounded(1);
+                std::thread::spawn(move || {
+                    let _ = tx.send_blocking(backend_bg.check_storage_dir(&dir, needed));
+                });
+                let cur = Rc::clone(&cur);
+                let upd = Rc::clone(&upd);
+                let err_w = err_w.clone();
+                let next_w = next_w.clone();
+                let report_st = Rc::clone(&report_st);
+                glib::spawn_future_local(async move {
+                    let Ok(res) = rx.recv().await else { return };
+                    if let Some(nb) = next_w.upgrade() {
+                        nb.set_sensitive(true);
+                        nb.set_label("Next");
+                    }
+                    // The user may have gone Back while the check ran.
+                    if cur.get() != 2 {
+                        return;
+                    }
+                    match res {
+                        Ok(report) => {
+                            *report_st.borrow_mut() = Some(report);
+                            upd(3);
+                        }
+                        Err(e) => {
+                            if let Some(err) = err_w.upgrade() {
+                                err.set_text(&e.to_string());
+                                err.set_visible(true);
+                            }
+                        }
+                    }
+                });
                 return;
             }
             if step == 3 {
@@ -841,6 +935,10 @@ pub fn open_create_vm_wizard(
 
             std::thread::spawn(move || {
                 let res = (|| -> vmui_core::CoreResult<(String, Option<String>, Option<String>)> {
+                    backend_bg.check_storage_dir(
+                        &spec.storage_dir,
+                        spec.disk_size_gib.saturating_mul(GIB),
+                    )?;
                     let vol_name = format!("{}.qcow2", spec.name);
                     let disk_path = backend_bg.create_qcow2_volume(
                         &spec.storage_dir,
