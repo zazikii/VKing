@@ -1,6 +1,7 @@
 //! `vmui` — fast native KVM/QEMU desktop manager.
 
 mod account_dialog;
+mod bench;
 mod create_wizard;
 mod dialogs;
 mod edit_vm;
@@ -21,11 +22,13 @@ use vmui_core::{APP_ID, APP_NAME, APP_VERSION, DEFAULT_LIBVIRT_URI, validate_loc
 struct CliOptions {
     uri: String,
     bench_startup: bool,
+    bench_idle: bool,
 }
 
 fn parse_cli() -> CliOptions {
     let mut uri = DEFAULT_LIBVIRT_URI.to_string();
     let mut bench_startup = false;
+    let mut bench_idle = false;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -36,6 +39,9 @@ fn parse_cli() -> CliOptions {
             }
             "--bench-startup" => {
                 bench_startup = true;
+            }
+            "--bench-idle" => {
+                bench_idle = true;
             }
             "-V" | "--version" => {
                 println!("{APP_NAME} {APP_VERSION}");
@@ -48,6 +54,7 @@ fn parse_cli() -> CliOptions {
                      OPTIONS:\n  \
                        --uri <URI>        Local libvirt URI: qemu:///system, qemu:///session, or test:///default (default: {DEFAULT_LIBVIRT_URI})\n  \
                        --bench-startup    Measure startup-to-usable-VM-list time and RSS, then exit\n  \
+                       --bench-idle       Measure idle CPU over 10 s with the window open, then exit\n  \
                        -V, --version      Print version and exit\n  \
                        -h, --help         Show help"
                 );
@@ -56,7 +63,11 @@ fn parse_cli() -> CliOptions {
             _ => {}
         }
     }
-    CliOptions { uri, bench_startup }
+    CliOptions {
+        uri,
+        bench_startup,
+        bench_idle,
+    }
 }
 
 fn main() {
@@ -94,8 +105,10 @@ fn main() {
 
     let uri = opts.uri;
     let bench_startup = opts.bench_startup;
+    let bench_idle = opts.bench_idle;
     app.connect_activate(move |app| {
-        let win = window::build_main_window(app, uri.clone(), startup_at, bench_startup);
+        let win =
+            window::build_main_window(app, uri.clone(), startup_at, bench_startup, bench_idle);
         win.present();
     });
 

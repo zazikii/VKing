@@ -232,6 +232,7 @@ CLI flags and environment variables:
 vking --uri qemu:///system        # connect to a local libvirt URI (default: qemu:///system)
 vking --version                   # print installed VKing version
 vking --bench-startup             # measure cold start to usable VM list and RSS, then exit
+vking --bench-idle                # measure idle CPU over 10 s with the window open, then exit
 RUST_LOG=info vking               # control tracing verbosity (error, warn, info, debug, trace)
 ```
 

@@ -6,7 +6,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use gtk4::prelude::*;
 use gtk4::{
@@ -122,7 +122,10 @@ pub fn build_main_window(
     uri: String,
     startup_at: Instant,
     bench_startup: bool,
+    bench_idle: bool,
 ) -> ApplicationWindow {
+    // Either benchmark keeps VKing from opening VM displays, update checks and the Setup Check.
+    let bench_any = bench_startup || bench_idle;
     let window = ApplicationWindow::builder()
         .application(app)
         .title(APP_NAME)
@@ -570,7 +573,7 @@ pub fn build_main_window(
                 let connecting_uuid = st_ref.connecting_display_uuid.as_deref();
 
                 match &vm_opt {
-                    Some(vm) if vm.state.is_running() && !bench_startup => {
+                    Some(vm) if vm.state.is_running() && !bench_any => {
                         let already = active_uuid == Some(vm.uuid.as_str())
                             || connecting_uuid == Some(vm.uuid.as_str());
                         let disconnect =
@@ -1642,7 +1645,7 @@ pub fn build_main_window(
     window.add_controller(key_ctrl);
 
     // Optional non-blocking background update check on startup (opt-in, off by default).
-    if !bench_startup && settings_state.borrow().check_updates_on_startup {
+    if !bench_any && settings_state.borrow().check_updates_on_startup {
         let repo_bg = detect_repo_dir(&settings_state.borrow());
         let (utx, urx) = async_channel::bounded(1);
         std::thread::spawn(move || {
@@ -1705,8 +1708,8 @@ pub fn build_main_window(
             p.set_text(&uri_label);
         }
 
-        // First-start Setup Check (only opens automatically on first run; skipped in --bench-startup).
-        if !bench_startup
+        // First-start Setup Check (only opens automatically on first run; skipped in benchmarks).
+        if !bench_any
             && crate::setup_dialog::is_first_start()
             && let Some(win) = win_weak.upgrade()
         {
@@ -1781,6 +1784,9 @@ pub fn build_main_window(
                             }
                             break;
                         }
+                        if bench_idle {
+                            start_idle_bench(win_weak.clone());
+                        }
                     }
                 }
                 BackendEvent::StatsUpdated(map) => {
@@ -1844,6 +1850,28 @@ fn classify_permission_denied_recovery(
             (banner, None)
         }
     }
+}
+
+/// `--bench-idle`: settle for 3 s, measure process CPU over 10 s with the window open, print
+/// one `BENCH` line and close the window.
+fn start_idle_bench(win_weak: glib::WeakRef<ApplicationWindow>) {
+    const SETTLE: Duration = Duration::from_secs(3);
+    const MEASURE_SECS: u64 = 10;
+    glib::timeout_add_local_once(SETTLE, move || {
+        let cpu_start = crate::bench::process_cpu_time();
+        let wall_start = Instant::now();
+        glib::timeout_add_local_once(Duration::from_secs(MEASURE_SECS), move || {
+            let cpu = crate::bench::process_cpu_time().saturating_sub(cpu_start);
+            let percent = crate::bench::cpu_percent(cpu, wall_start.elapsed());
+            println!(
+                "BENCH idle_cpu_percent={percent:.2} rss_mb={:.1} seconds={MEASURE_SECS}",
+                current_rss_mb()
+            );
+            if let Some(win) = win_weak.upgrade() {
+                win.close();
+            }
+        });
+    });
 }
 
 fn current_rss_mb() -> f64 {
