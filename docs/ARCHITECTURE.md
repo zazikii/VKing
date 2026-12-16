@@ -6,7 +6,7 @@ VKing is structured as a three-crate Rust workspace so core virtualization logic
 
 | Crate | Path | Dependencies | Responsibility |
 | --- | --- | --- | --- |
-| `vmui-core` | `crates/core` | `virt`, `virt-sys`, `roxmltree`, `async-channel`, `libc` | `Backend` trait, `LibvirtBackend`, isolated `poll(2)` event loop, 1 Hz bulk stats, surgical XML patcher, GPU/host capability prober, VM XML builder, Setup Check. **Zero GTK dependencies.** |
+| `vmui-core` | `crates/core` | `virt`, `virt-sys`, `roxmltree`, `async-channel`, `libc` | `Backend` trait, `LibvirtBackend`, isolated `poll(2)` event loop, 1 Hz bulk stats, surgical XML patcher, GPU/host capability prober, VM XML builder, disk folder checks, Setup Check. **Zero GTK dependencies.** |
 | `vmui-display` | `crates/display` | `gtk4`, `qemu-display`, `zbus`, `memmap2`, `cpal`, `vmui-core` | Embeddable `VmDisplayWidget`, custom `VmPaintable` (`GdkDmabufTexture` / SHM / copy / VNC), QEMU P2P D-Bus session, native RFB 3.8 VNC client, German QNUM keymap, off-thread audio. |
 | `vking` (`vmui-app`) | `crates/app` | `gtk4`, `vmui-core`, `vmui-display` | Zaziki UI GTK 4 shell, VM list, power controls, 4-step Create VM wizard, Edit VM hardware + raw XML panels, Snapshots manager, Setup Check dialog. |
 
@@ -49,6 +49,16 @@ VKing avoids this completely in [`crates/core/src/libvirt/events.rs`](../crates/
 - The logo is decoded with GTK's own PNG loader (`gdk::Texture::from_bytes`), not gdk-pixbuf, which would start a sandboxed glycin loader process for the app's lifetime.
 - SHM and copy (VNC) screen updates only mark the frame dirty; the texture is built once per drawn frame in `VmPaintable::snapshot` (`LazyFrame`), so several guest updates between two frames cost one full-frame copy.
 - `vking --bench-idle` measures process CPU over 10 s with the window open (after an 8 s settle) and prints `BENCH idle_cpu_percent=… rss_mb=… seconds=10`.
+
+## Storage Folders
+
+New VM disks are libvirt storage volumes, so libvirt creates them and can delete them with the VM.
+
+- **One pool per folder.** `ensure_storage_pool` in the worker finds the pool whose `<target><path>` is the chosen folder (`virStoragePoolLookupByTargetPath`, or a scan of every pool's XML on drivers without it, such as `test:///`). Without one it defines, builds, starts and autostarts a `dir` pool: `default` for `/var/lib/libvirt/images`, otherwise the first free `vking-<folder>[-N]` name. A pool is never reused by name alone, because `/mnt/a/vms` and `/mnt/b/vms` derive the same one.
+- **Checked before use.** [`storage::check_storage_dir`](../crates/core/src/storage.rs) reads the folder once into a plain snapshot (`stat`, `statvfs`/`statfs`, `access(2)`, the `system.posix_acl_access` xattr of every folder on the literal and the resolved path) and judges it with a pure function, so every rule has a unit test without real drives. It refuses a missing or read-only folder, one you can't write to (unless libvirt already has a pool there), less free space than the full disk size, and, under `qemu:///system`, a folder QEMU's account can't enter or an exFAT/FAT/NTFS drive it couldn't write to. QEMU's account comes from `user =` in `qemu.conf`, else the dedicated `libvirt-qemu`/`qemu` user; root or no account means no QEMU check.
+- **Libvirt's default folder** only gets the read-only and free-space checks (against its nearest existing parent before libvirt creates it).
+- **Where it runs.** `Backend::check_storage_dir` asks the worker only whether a pool exists; the file system probe runs on the caller's thread, so a slow drive never stalls the libvirt worker. The wizard calls it on step 2 **Next** and again right before creating the disk; Settings calls it when the default folder changes.
+- **Follow-on files.** The Windows answer disc is uploaded into the system disk's own folder, so it lands in the same pool.
 
 ## Surgical XML Editing
 

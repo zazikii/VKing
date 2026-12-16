@@ -72,7 +72,7 @@ VKing is a lightweight desktop front end for KVM/QEMU through libvirt (`qemu:///
 | Live telemetry | CPU %, RAM used/total, disk read/write, network RX/TX | One 1 Hz `virConnectGetAllDomainStats` call, paused when window is hidden |
 | VM display | D-Bus P2P DMABUF, D-Bus SHM (`ScanoutMap`), raw copy, RFB 3.8 VNC | `VmPaintable` + `GtkGraphicsOffload`, debounced guest resize, `F11` chrome-free fullscreen, collapsible sidebar (`Ctrl+B`) |
 | Input, clipboard, audio | German ISO/AltGr keyboard, relative/absolute mouse, opt-in per-VM UTF-8 clipboard, sound | QNUM hardware scancodes, opt-in focus-gated `org.qemu.Display1.Clipboard` (off by default), off-thread `cpal` playback with mute toggle |
-| New VMs (4-step wizard) | Linux & Windows 11 from ISO (`virtio-win` prompt for Windows) | Probes QEMU, libvirt, OVMF, `swtpm`, `io_uring`, GPU drivers and btrfs CoW; explains every downgrade |
+| New VMs (4-step wizard) | Linux & Windows 11 from ISO (`virtio-win` prompt for Windows), disk in a folder you pick | Probes QEMU, libvirt, OVMF, `swtpm`, `io_uring`, GPU drivers and btrfs CoW; checks the disk folder before use; explains every downgrade |
 | Windows auto-install | Windows 11 Home/Pro/Education, local account | Answer file + ISO built in Rust, uploaded via libvirt, account asked in a popup on first start, disc deleted after setup |
 | Hardware editing | CPU, RAM, Display/3D & render node, disks/ISOs, NICs/queues, USB passthrough, `virtiofs` shared folders (read-only by default), boot order | Span-based surgical XML edits (`roxmltree`), plus `JetBrains Mono` raw XML editor validated via `VIR_DOMAIN_DEFINE_VALIDATE` |
 | Snapshots | Internal & external domain snapshots | List, create, confirmed restore and confirmed delete |
@@ -211,6 +211,18 @@ Every default is checked against installed QEMU, libvirt and host GPU driver sup
 > [!TIP]
 > On **btrfs**, disabling copy-on-write on `/var/lib/libvirt/images` (`sudo chattr +C /var/lib/libvirt/images`) avoids heavy `.qcow2` fragmentation and speeds up disk I/O, at the trade-off of disabling btrfs data checksums for newly created files in that folder. Both `setup.sh` and the Create VM wizard explain this trade-off and let you decide.
 
+### Disk folder
+
+New disks go to `/var/lib/libvirt/images` unless you pick another folder in step 2 of the Create VM wizard. The field starts with the default from **Settings → Default VM disk storage directory**. VKing makes each folder a libvirt `dir` storage pool (`vking-<folder>`), so libvirt creates the disks and can delete them with the VM.
+
+Before a disk is created, VKing checks the folder and refuses it with the reason and the fix if:
+
+- it does not exist, is not a folder, is on a read-only filesystem, or you can't write to it;
+- it has less free space than the full disk size (a `.qcow2` grows up to that size);
+- under `qemu:///system`, QEMU's account (for example `libvirt-qemu`) can't enter it, or the drive is exFAT, FAT or NTFS, which can't hand the disk file to that account.
+
+Drives that your desktop auto-mounts under `/run/media/<user>` fail the QEMU check. Mount the drive under `/mnt` instead ([Troubleshooting](docs/TROUBLESHOOTING.md#vm-disks-on-another-drive)). Libvirt's own `/var/lib/libvirt/images` only gets the read-only and free-space checks, so nothing changes for anyone who keeps the default.
+
 ## Keyboard shortcuts and CLI
 
 | Shortcut | Action |
@@ -275,7 +287,7 @@ See [SECURITY.md](SECURITY.md) for vulnerability reporting and security policy d
 
 - [Architecture](docs/ARCHITECTURE.md) — crates, threading model, isolated `poll(2)` event loop, surgical XML patcher and `Backend` trait.
 - [Display & graphics pipeline](docs/DISPLAY.md) — QEMU P2P D-Bus, `SO_PEERCRED`, DMABUF offload, GPU driver matrix, German QNUM keymap and audio.
-- [Troubleshooting](docs/TROUBLESHOOTING.md) — UFW/firewalld `virbr0` DHCP & NAT, NVIDIA `EGL_NOT_INITIALIZED`, `$HOME` ISO ACLs, storage pools and btrfs CoW.
+- [Troubleshooting](docs/TROUBLESHOOTING.md) — UFW/firewalld `virbr0` DHCP & NAT, NVIDIA `EGL_NOT_INITIALIZED`, `$HOME` ISO ACLs, storage pools, VM disks on another drive and btrfs CoW.
 - [Implementation plan](plan.md) — milestones, library decisions (`qemu-display` vs `libmks`) and version 1 scope.
 - [Contributing](CONTRIBUTING.md) — distro dev dependencies, engineering rules and PR checklist.
 - [Security policy](SECURITY.md) — security model and private advisory reporting.
@@ -290,7 +302,7 @@ cargo test --workspace
 cargo build --release --bin vking
 ```
 
-The automated test suite covers libvirt lifecycle and event push, visibility-gated bulk stats, snapshot round-trips, automatic storage pool provisioning and unique disk naming, host capability XML parsing, Linux/Windows 11/Venus/NVIDIA/dual-GPU XML generation, surgical XML preservation (including `virt-manager` metadata, PCI addresses and libvirt 12 `virtio-vga-gl`), German ISO/AltGr QNUM scancodes, and letterboxed pointer mapping.
+The automated test suite covers libvirt lifecycle and event push, visibility-gated bulk stats, snapshot round-trips, automatic storage pool provisioning and unique disk naming, disk folder checks (free space, POSIX ACLs, exFAT, one pool per folder), host capability XML parsing, Linux/Windows 11/Venus/NVIDIA/dual-GPU XML generation, surgical XML preservation (including `virt-manager` metadata, PCI addresses and libvirt 12 `virtio-vga-gl`), German ISO/AltGr QNUM scancodes, and letterboxed pointer mapping.
 
 ### Source layout
 
@@ -299,6 +311,7 @@ The automated test suite covers libvirt lifecycle and event push, visibility-gat
 | `crates/core/src/backend.rs` | Hypervisor-agnostic `Backend` trait and `BackendEvent` stream. |
 | `crates/core/src/libvirt/` | Dedicated worker thread, isolated `poll(2)` event loop, bulk stats, local URI guard, auto-pools/networks. |
 | `crates/core/src/xml_patch.rs` | Span-based surgical domain XML editor preserving untouched `virt-manager` XML. |
+| `crates/core/src/storage.rs` | Disk folder checks: exists, writable, free space, and QEMU's account can enter it (mode bits + POSIX ACLs, exFAT/FAT/NTFS). |
 | `crates/core/src/capabilities.rs` | Host KVM, OVMF, `io_uring`, GPU driver (`amdgpu`/`xe`/`i915`/`nvidia`), btrfs CoW and QEMU ACL helpers. |
 | `crates/core/src/vm_builder.rs` | Linux, Windows 11 and experimental Venus `<qemu:override>` XML generator. |
 | `crates/core/src/setup_check.rs` | Distro-aware first-start readiness checks and fix commands. |

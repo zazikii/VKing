@@ -87,6 +87,28 @@ VM disk images (`.qcow2`) on btrfs with CoW enabled suffer heavy random-write fr
 
 ---
 
+## VM disks on another drive
+
+Pick the folder in step 2 of the Create VM wizard, or set the default in **Settings → Default VM disk storage directory**. VKing refuses a folder that would break the VM and says why. The usual reasons with a second drive:
+
+- **QEMU can't enter it.** Under `qemu:///system` QEMU runs as its own account (`libvirt-qemu` or `qemu`). Desktops auto-mount drives under `/run/media/<user>`, which only your account may enter, and a `0700` home folder keeps it out too. VKing never opens these folders for QEMU.
+- **The drive is exFAT, FAT or NTFS.** These filesystems store no Linux file owners, so libvirt can't hand the disk file to QEMU's account and QEMU can't write to it. Use ext4, btrfs or xfs for VM disks.
+- **Not enough free space.** The drive needs room for the full disk size, because the `.qcow2` file grows up to it and a full drive pauses the VM.
+
+**Recommended setup:** a Linux filesystem mounted under `/mnt` through `/etc/fstab`, with a folder you own:
+
+```bash
+lsblk -f                                   # find the drive's UUID and filesystem
+sudo mkdir -p /mnt/vms
+echo 'UUID=<uuid> /mnt/vms ext4 defaults,nofail 0 2' | sudo tee -a /etc/fstab
+sudo mount /mnt/vms
+sudo chown "$USER": /mnt/vms
+```
+
+Then choose `/mnt/vms` in the wizard or in Settings. VKing creates a libvirt storage pool for it (`vking-vms`; another folder with the same name gets `vking-vms-2`), so libvirt can also delete the disks when you delete a VM. Reformatting an exFAT or NTFS drive to ext4 erases it, so copy its files off first.
+
+---
+
 ## Permission denied connecting to `qemu:///system`
 
 Never run `vking` as root. Add your regular user to the `libvirt` and `kvm` groups, then log out and back in (note: membership in the `libvirt` group is root-equivalent on the host):
