@@ -213,6 +213,42 @@ mod tests {
     }
 
     #[test]
+    fn failed_vm_definition_deletes_the_new_disk() {
+        let backend = LibvirtBackend::connect("test:///default").expect("connect");
+        let dir = std::env::temp_dir().join(format!("vking-test-cleanup-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // test:///default already has a domain named "test", so defining another one fails
+        // after the disk was created (like libvirt finding no matching firmware).
+        let spec = crate::model::CreateVmSpec {
+            name: "test".into(),
+            os: crate::model::GuestOs::Linux,
+            iso_path: "/isos/linux.iso".into(),
+            virtio_win_iso: None,
+            vcpus: 1,
+            memory_mib: 1024,
+            disk_size_gib: 1,
+            storage_dir: dir.clone(),
+            enable_3d_accel: false,
+            enable_venus_experimental: false,
+            rendernode: None,
+            start_immediately: false,
+            auto_install: None,
+        };
+        let caps = crate::capabilities::parse_domain_capabilities("");
+
+        let created = crate::vm_builder::create_vm(&*backend, &spec, &caps);
+        // Had the failed attempt left `test.qcow2` behind, the retry would get `test-2.qcow2`.
+        let retry = backend.create_qcow2_volume(&dir, "test.qcow2", 1);
+        if let Ok(path) = &retry {
+            let _ = backend.delete_volume(path);
+        }
+        std::fs::remove_dir(&dir).unwrap();
+
+        assert!(created.is_err(), "defining a second 'test' must fail");
+        assert_eq!(retry.unwrap(), dir.join("test.qcow2"));
+    }
+
+    #[test]
     fn same_named_folders_get_separate_pools() {
         let backend = LibvirtBackend::connect("test:///default").expect("connect");
         let base = std::env::temp_dir().join(format!("vking-test-dup-{}", std::process::id()));

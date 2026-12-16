@@ -15,7 +15,7 @@ use gtk4::{
 use vmui_core::capabilities::probe_host_capabilities;
 use vmui_core::settings::AppSettings;
 use vmui_core::storage::{GIB, StorageReport, format_gib, shell_quote};
-use vmui_core::vm_builder::build_new_vm_xml;
+use vmui_core::vm_builder::{build_new_vm_xml, create_vm};
 use vmui_core::win_unattend::WindowsEdition;
 use vmui_core::{APP_NAME, Backend, CreateVmSpec, GuestOs, HostCapabilities};
 
@@ -935,18 +935,7 @@ pub fn open_create_vm_wizard(
 
             std::thread::spawn(move || {
                 let res = (|| -> vmui_core::CoreResult<(String, Option<String>, Option<String>)> {
-                    backend_bg.check_storage_dir(
-                        &spec.storage_dir,
-                        spec.disk_size_gib.saturating_mul(GIB),
-                    )?;
-                    let vol_name = format!("{}.qcow2", spec.name);
-                    let disk_path = backend_bg.create_qcow2_volume(
-                        &spec.storage_dir,
-                        &vol_name,
-                        spec.disk_size_gib,
-                    )?;
-                    let generated = build_new_vm_xml(&spec, &disk_path, &caps);
-                    let vm = backend_bg.define_vm_xml(&generated.xml, true)?;
+                    let vm = create_vm(backend_bg.as_ref(), &spec, &caps)?;
                     // Automatic installs never start here: the account popup comes first.
                     let account_prompt = (spec.auto_install.is_some() && spec.start_immediately)
                         .then(|| spec.name.clone());

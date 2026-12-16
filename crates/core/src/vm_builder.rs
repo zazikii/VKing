@@ -7,14 +7,39 @@
 use std::path::Path;
 
 use crate::auto_install::{AutoInstallInfo, AutoInstallState, auto_install_element_xml};
+use crate::backend::Backend;
+use crate::error::CoreResult;
 use crate::libvirt::parse::xml_escape;
-use crate::model::{CreateVmSpec, GuestOs, HostCapabilities};
+use crate::model::{CreateVmSpec, GuestOs, HostCapabilities, VmSummary};
+use crate::storage::GIB;
 
 /// Generated domain XML plus any fallback notes when a host lacked an ideal default.
 #[derive(Debug, Clone)]
 pub struct GeneratedVmXml {
     pub xml: String,
     pub fallback_notes: Vec<String>,
+}
+
+/// Check the disk folder, create the new VM's disk and define the VM. If libvirt refuses the VM
+/// (e.g. no matching firmware), the new disk is deleted again so the attempt leaves nothing behind.
+pub fn create_vm(
+    backend: &dyn Backend,
+    spec: &CreateVmSpec,
+    caps: &HostCapabilities,
+) -> CoreResult<VmSummary> {
+    backend.check_storage_dir(&spec.storage_dir, spec.disk_size_gib.saturating_mul(GIB))?;
+    let disk_path = backend.create_qcow2_volume(
+        &spec.storage_dir,
+        &format!("{}.qcow2", spec.name),
+        spec.disk_size_gib,
+    )?;
+    let generated = build_new_vm_xml(spec, &disk_path, caps);
+    backend
+        .define_vm_xml(&generated.xml, true)
+        .inspect_err(|_| {
+            // The define error is what the user needs to see; a failed cleanup must not hide it.
+            let _ = backend.delete_volume(&disk_path);
+        })
 }
 
 /// Build optimal libvirt domain XML for a new VM, checking all defaults against `caps`.
