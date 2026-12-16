@@ -372,6 +372,8 @@ listbox.vm-list > row:selected {
 
 /* ----------------------------------------------------------------------------
  * Expressive empty-state animation ONLY (respects .reduced-motion)
+ * Finite on purpose: a running CSS animation makes GTK redraw the window every
+ * frame (120 Hz), so it floats twice when shown and then rests.
  * ---------------------------------------------------------------------------- */
 
 @keyframes zaziki-empty-float {
@@ -382,7 +384,8 @@ listbox.vm-list > row:selected {
 
 .empty-state-glyph {
     color: @text_secondary;
-    animation: zaziki-empty-float 2.8s ease-in-out infinite;
+    animation: zaziki-empty-float 2.8s ease-in-out 2;
+    animation-fill-mode: forwards;
 }
 
 .reduced-motion,

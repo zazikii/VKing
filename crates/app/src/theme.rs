@@ -40,3 +40,15 @@ pub fn bind_reduced_motion(window: &impl IsA<gtk4::Widget>) {
         });
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::ZAZIKI_CSS;
+
+    #[test]
+    fn theme_css_has_no_infinite_animation() {
+        // An infinite CSS animation redraws the window every frame (120 Hz) for as long as it is
+        // visible, which kept VKing at ~2% CPU while idle.
+        assert!(!ZAZIKI_CSS.contains("infinite"));
+    }
+}

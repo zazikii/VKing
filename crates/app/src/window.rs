@@ -1852,10 +1852,10 @@ fn classify_permission_denied_recovery(
     }
 }
 
-/// `--bench-idle`: settle for 3 s, measure process CPU over 10 s with the window open, print
-/// one `BENCH` line and close the window.
+/// `--bench-idle`: settle for 8 s (past the empty-state float, 2 x 2.8 s), measure process CPU
+/// over 10 s with the window open, print one `BENCH` line and close the window.
 fn start_idle_bench(win_weak: glib::WeakRef<ApplicationWindow>) {
-    const SETTLE: Duration = Duration::from_secs(3);
+    const SETTLE: Duration = Duration::from_secs(8);
     const MEASURE_SECS: u64 = 10;
     glib::timeout_add_local_once(SETTLE, move || {
         let cpu_start = crate::bench::process_cpu_time();
