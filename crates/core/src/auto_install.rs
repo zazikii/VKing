@@ -808,6 +808,7 @@ mod prepare_tests {
     use super::*;
     use crate::backend::{BackendEvent, DeleteOptions, GraphicsStream};
     use crate::model::{SnapshotInfo, UsbHostDevice, VmState, VmSummary};
+    use crate::storage::StorageReport;
 
     const PASSWORD: &str = "S3cret-pw!";
 
@@ -912,6 +913,9 @@ mod prepare_tests {
             unimplemented!()
         }
         fn create_qcow2_volume(&self, _: &Path, _: &str, _: u64) -> CoreResult<PathBuf> {
+            unimplemented!()
+        }
+        fn check_storage_dir(&self, _: &Path, _: u64) -> CoreResult<StorageReport> {
             unimplemented!()
         }
         fn domain_capabilities_xml(&self) -> CoreResult<String> {

@@ -6,6 +6,7 @@ use async_channel::Receiver;
 
 use crate::error::CoreResult;
 use crate::model::{SnapshotInfo, UsbHostDevice, VmState, VmStats, VmSummary};
+use crate::storage::StorageReport;
 
 /// Options controlling VM deletion. Disks are NEVER deleted unless explicitly listed & opted in.
 #[derive(Debug, Clone, Default)]
@@ -112,6 +113,14 @@ pub trait Backend: Send + Sync {
         filename: &str,
         size_gib: u64,
     ) -> CoreResult<PathBuf>;
+
+    /// Check that a new disk of `needed_bytes` can live in `dir` and that QEMU could use it
+    /// (see `storage::check_storage_dir`). Refusals come back as `CoreError::Storage`.
+    fn check_storage_dir(
+        &self,
+        dir: &std::path::Path,
+        needed_bytes: u64,
+    ) -> CoreResult<StorageReport>;
 
     /// Return raw domain capabilities XML from libvirt for capability probing.
     fn domain_capabilities_xml(&self) -> CoreResult<String>;

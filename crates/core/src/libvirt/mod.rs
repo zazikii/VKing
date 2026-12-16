@@ -192,4 +192,70 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn custom_folder_disk_is_created_in_its_own_pool_and_deletable() {
+        let backend = LibvirtBackend::connect("test:///default").expect("connect");
+        let dir = std::env::temp_dir().join(format!("vking-test-folder-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let checked = backend.check_storage_dir(&dir, crate::storage::GIB);
+        let disk = backend.create_qcow2_volume(&dir, "vking-test-folder.qcow2", 1);
+        let deleted = disk.as_ref().ok().map(|path| backend.delete_volume(path));
+        std::fs::remove_dir(&dir).unwrap();
+
+        assert!(checked.is_ok(), "temp folder must pass: {checked:?}");
+        assert_eq!(disk.unwrap(), dir.join("vking-test-folder.qcow2"));
+        assert!(
+            matches!(deleted, Some(Ok(()))),
+            "libvirt deletes it: {deleted:?}"
+        );
+    }
+
+    #[test]
+    fn same_named_folders_get_separate_pools() {
+        let backend = LibvirtBackend::connect("test:///default").expect("connect");
+        let base = std::env::temp_dir().join(format!("vking-test-dup-{}", std::process::id()));
+        let first = base.join("a").join("vms");
+        let second = base.join("b").join("vms");
+
+        let first_disk = backend
+            .create_qcow2_volume(&first, "vking-test-dup.qcow2", 1)
+            .expect("first folder");
+        let second_disk = backend
+            .create_qcow2_volume(&second, "vking-test-dup.qcow2", 1)
+            .expect("second folder");
+
+        assert_eq!(first_disk, first.join("vking-test-dup.qcow2"));
+        assert_eq!(second_disk, second.join("vking-test-dup.qcow2"));
+    }
+
+    #[test]
+    fn check_storage_dir_refuses_missing_folder() {
+        let backend = LibvirtBackend::connect("test:///default").expect("connect");
+        let err = backend
+            .check_storage_dir(std::path::Path::new("/nonexistent/vking-test"), 0)
+            .unwrap_err();
+        assert!(err.to_string().contains("does not exist"), "{err}");
+    }
+
+    #[test]
+    fn known_pool_waives_the_write_check() {
+        // SAFETY: `geteuid` has no preconditions.
+        if unsafe { libc::geteuid() } == 0 {
+            return; // root can write anywhere; nothing to learn.
+        }
+        let backend = LibvirtBackend::connect("test:///default").expect("connect");
+        let usr = std::path::Path::new("/usr");
+        let before = backend.check_storage_dir(usr, 0).unwrap_err();
+        assert!(before.to_string().contains("You can't write"), "{before}");
+
+        // The test driver keeps pools and volumes in memory; nothing is written to /usr.
+        backend
+            .create_qcow2_volume(usr, "vking-test-usr.qcow2", 1)
+            .expect("test driver pool at /usr");
+        backend
+            .check_storage_dir(usr, 0)
+            .expect("libvirt writes into its own pool");
+    }
 }

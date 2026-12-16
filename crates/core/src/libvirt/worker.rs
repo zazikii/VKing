@@ -30,6 +30,7 @@ use crate::libvirt::parse::{
 use crate::libvirt::stats::StatsTracker;
 use crate::libvirt::stats_schedule::{StatsAction, StatsSchedule};
 use crate::model::{GraphicsKind, SnapshotInfo, UsbHostDevice, VmState, VmSummary};
+use crate::storage::{StorageContext, StorageReport, check_storage_dir};
 
 /// How long `virDomainSendKey` holds each key down.
 const SEND_KEY_HOLD_MS: u32 = 60;
@@ -132,6 +133,10 @@ enum WorkerCmd {
         size_gib: u64,
         reply: StdSender<CoreResult<PathBuf>>,
     },
+    HasStoragePool {
+        dir: PathBuf,
+        reply: StdSender<CoreResult<bool>>,
+    },
     DomainCapabilitiesXml(StdSender<CoreResult<String>>),
     UploadVolume {
         pool_dir: PathBuf,
@@ -159,6 +164,7 @@ enum WorkerCmd {
 }
 
 pub struct LibvirtBackend {
+    uri: String,
     cmd_tx: StdSender<WorkerCmd>,
     event_rx: Receiver<BackendEvent>,
     worker: Mutex<Option<JoinHandle<()>>>,
@@ -176,10 +182,11 @@ impl LibvirtBackend {
         let (init_tx, init_rx) = mpsc::channel::<CoreResult<()>>();
 
         let cmd_tx_for_events = cmd_tx.clone();
+        let worker_uri = uri.clone();
         let worker = std::thread::Builder::new()
             .name("vmui-libvirt-worker".into())
             .spawn(move || {
-                worker_main(uri, cmd_rx, cmd_tx_for_events, event_tx, init_tx);
+                worker_main(worker_uri, cmd_rx, cmd_tx_for_events, event_tx, init_tx);
             })?;
 
         init_rx
@@ -187,6 +194,7 @@ impl LibvirtBackend {
             .map_err(|_| CoreError::WorkerDisconnected)??;
 
         Ok(Arc::new(Self {
+            uri,
             cmd_tx,
             event_rx,
             worker: Mutex::new(Some(worker)),
@@ -348,6 +356,17 @@ impl Backend for LibvirtBackend {
             size_gib,
             reply,
         })
+    }
+
+    fn check_storage_dir(&self, dir: &Path, needed_bytes: u64) -> CoreResult<StorageReport> {
+        let pool_dir = dir.to_path_buf();
+        let pool_exists = self.call(|reply| WorkerCmd::HasStoragePool {
+            dir: pool_dir,
+            reply,
+        })?;
+        // File system probing runs here, on the caller's thread, never on the worker.
+        let ctx = StorageContext::for_uri(&self.uri, pool_exists);
+        Ok(check_storage_dir(dir, needed_bytes, &ctx)?)
     }
 
     fn upload_volume(&self, pool_dir: &Path, filename: &str, data: Vec<u8>) -> CoreResult<PathBuf> {
@@ -701,6 +720,9 @@ fn handle_command(
                 .or_else(|_| conn.domain_capabilities(None, None, None, None, 0))
                 .map_err(CoreError::from);
             let _ = reply.send(res);
+        }
+        WorkerCmd::HasStoragePool { dir, reply } => {
+            let _ = reply.send(Ok(find_pool_for_dir(conn, &dir).is_some()));
         }
         WorkerCmd::UploadVolume {
             pool_dir,
@@ -1122,23 +1144,51 @@ fn define_dir_storage_pool(
     Ok(pool)
 }
 
+/// The `<target><path>` of a pool, if its XML can be read.
+fn pool_target_path(pool: &StoragePool) -> Option<PathBuf> {
+    let xml = pool.xml_desc(0).ok()?;
+    let doc = roxmltree::Document::parse(&xml).ok()?;
+    let target = doc
+        .root_element()
+        .children()
+        .find(|n| n.has_tag_name("target"))?;
+    let path = target.children().find(|n| n.has_tag_name("path"))?.text()?;
+    Some(PathBuf::from(path.trim()))
+}
+
+/// The pool whose target folder is `dir`. Drivers without `virStoragePoolLookupByTargetPath`
+/// (such as `test:///`) get a scan of every pool's XML instead.
+fn find_pool_for_dir(conn: &Connect, dir: &Path) -> Option<StoragePool> {
+    if let Ok(pool) = conn.lookup_storage_pool_by_target_path(&dir.to_string_lossy()) {
+        return Some(pool);
+    }
+    conn.list_all_storage_pools(0)
+        .ok()?
+        .into_iter()
+        .find(|pool| pool_target_path(pool).is_some_and(|path| path == dir))
+}
+
+/// A `vking-<folder>` pool name no other pool uses yet (`vking-vms`, then `vking-vms-2`, ...).
+fn free_pool_name(conn: &Connect, dir: &Path) -> String {
+    let base = derive_pool_name(dir);
+    std::iter::once(base.clone())
+        .chain((2..=999).map(|n| format!("{base}-{n}")))
+        .find(|name| conn.lookup_storage_pool_by_name(name).is_err())
+        .unwrap_or(base)
+}
+
 fn ensure_storage_pool(conn: &Connect, pool_dir: &Path) -> CoreResult<StoragePool> {
     let pool_dir_str = pool_dir.to_string_lossy();
     let is_default_dir = pool_dir == Path::new(crate::capabilities::DEFAULT_STORAGE_DIR);
 
-    let pool = match conn.lookup_storage_pool_by_target_path(&pool_dir_str) {
-        Ok(p) => p,
-        Err(_) if is_default_dir => match conn.lookup_storage_pool_by_name("default") {
+    let pool = match find_pool_for_dir(conn, pool_dir) {
+        Some(p) => p,
+        None if is_default_dir => match conn.lookup_storage_pool_by_name("default") {
             Ok(p) => p,
             Err(_) => define_dir_storage_pool(conn, "default", &pool_dir_str)?,
         },
-        Err(_) => {
-            let pool_name = derive_pool_name(pool_dir);
-            match conn.lookup_storage_pool_by_name(&pool_name) {
-                Ok(p) => p,
-                Err(_) => define_dir_storage_pool(conn, &pool_name, &pool_dir_str)?,
-            }
-        }
+        // Never reuse a same-named pool: `/mnt/a/vms` and `/mnt/b/vms` both derive `vking-vms`.
+        None => define_dir_storage_pool(conn, &free_pool_name(conn, pool_dir), &pool_dir_str)?,
     };
 
     if !pool.is_active().unwrap_or(false) {
