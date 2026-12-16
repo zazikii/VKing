@@ -9,6 +9,7 @@ pub mod libvirt;
 pub mod model;
 pub mod settings;
 pub mod setup_check;
+pub mod storage;
 pub mod updater;
 pub mod vm_builder;
 pub mod win_unattend;

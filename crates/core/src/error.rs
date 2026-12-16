@@ -22,6 +22,9 @@ pub enum CoreError {
     #[error("graphics unavailable: {0}")]
     GraphicsUnavailable(String),
 
+    #[error("{0}")]
+    Storage(#[from] crate::storage::StorageDirError),
+
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
 
