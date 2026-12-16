@@ -63,6 +63,7 @@ pub fn parse_domain_capabilities(xml: &str) -> HostCapabilities {
         host_memory_mib: 16_384,
         uefi_available: false,
         secure_boot_available: false,
+        secure_boot_keys_available: false,
         virtio_gpu_3d: false,
         virtio_gpu_blob: false,
         dbus_graphics: false,
@@ -91,6 +92,20 @@ pub fn parse_domain_capabilities(xml: &str) -> HostCapabilities {
                     {
                         caps.uefi_available = true;
                     }
+                }
+                if let Some(features) = node.children().find(|c| c.has_tag_name("firmwareFeatures"))
+                {
+                    let offers_yes = |name: &str| {
+                        features.children().any(|en| {
+                            en.has_tag_name("enum")
+                                && en.attribute("name") == Some(name)
+                                && en.children().any(|v| v.text() == Some("yes"))
+                        })
+                    };
+                    if offers_yes("secureBoot") {
+                        caps.secure_boot_available = true;
+                    }
+                    caps.secure_boot_keys_available = offers_yes("enrolledKeys");
                 }
                 if let Some(loader) = node.children().find(|c| c.has_tag_name("loader")) {
                     if loader
@@ -764,6 +779,29 @@ mod tests {
         assert!(caps.virtio_gpu_3d);
         assert!(caps.virtio_gpu_blob);
         assert!(caps.swtpm_available);
+    }
+
+    #[test]
+    fn reads_enrolled_secure_boot_keys_from_firmware_features() {
+        let with_keys = |enrolled: &str| {
+            format!(
+                "<domainCapabilities><os supported='yes'>\
+                   <enum name='firmware'><value>efi</value></enum>\
+                   <firmwareFeatures supported='yes'>\
+                     <enum name='secureBoot'><value>yes</value><value>no</value></enum>\
+                     <enum name='enrolledKeys'>{enrolled}</enum>\
+                   </firmwareFeatures>\
+                 </os></domainCapabilities>"
+            )
+        };
+        // Arch's edk2-ovmf: Secure Boot firmware, but no variant with Microsoft's keys.
+        let caps = parse_domain_capabilities(&with_keys("<value>no</value>"));
+        assert!(caps.uefi_available);
+        assert!(caps.secure_boot_available);
+        assert!(!caps.secure_boot_keys_available);
+
+        let caps = parse_domain_capabilities(&with_keys("<value>yes</value><value>no</value>"));
+        assert!(caps.secure_boot_keys_available);
     }
 
     #[test]

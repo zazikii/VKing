@@ -34,14 +34,31 @@ pub fn build_new_vm_xml(
 
     // UEFI & Secure Boot (Windows 11)
     let os_xml = match (spec.os, caps.uefi_available, caps.secure_boot_available) {
-        (GuestOs::Windows11, true, true) => "  <os firmware='efi'>\n\
+        (GuestOs::Windows11, true, true) if caps.secure_boot_keys_available => {
+            "  <os firmware='efi'>\n\
                <type arch='x86_64' machine='q35'>hvm</type>\n\
                <firmware>\n\
                  <feature enabled='yes' name='enrolled-keys'/>\n\
                  <feature enabled='yes' name='secure-boot'/>\n\
                </firmware>\n\
              </os>\n"
-            .to_string(),
+                .to_string()
+        }
+        // Asking for enrolled keys libvirt doesn't offer makes defining the VM fail.
+        (GuestOs::Windows11, true, true) => {
+            notes.push(
+                "No firmware with Microsoft Secure Boot keys is installed: the VM gets Secure \
+                 Boot firmware without enrolled keys, so Secure Boot stays off inside Windows."
+                    .into(),
+            );
+            "  <os firmware='efi'>\n\
+               <type arch='x86_64' machine='q35'>hvm</type>\n\
+               <firmware>\n\
+                 <feature enabled='yes' name='secure-boot'/>\n\
+               </firmware>\n\
+             </os>\n"
+                .to_string()
+        }
         (GuestOs::Windows11, true, false) => {
             notes.push(
                 "Secure Boot firmware not advertised by libvirt: fell back to standard UEFI."
@@ -396,6 +413,7 @@ mod tests {
             host_memory_mib: 65_536,
             uefi_available: true,
             secure_boot_available: true,
+            secure_boot_keys_available: true,
             virtio_gpu_3d: true,
             virtio_gpu_blob: true,
             dbus_graphics: true,
@@ -476,6 +494,10 @@ mod tests {
         validate_xml_syntax(&out.xml).expect("valid XML");
         assert!(out.xml.contains("<hyperv mode='custom'>"));
         assert!(out.xml.contains("name='secure-boot'"));
+        assert!(
+            out.xml
+                .contains("<feature enabled='yes' name='enrolled-keys'/>")
+        );
         assert!(out.xml.contains("<tpm model='tpm-crb'>"));
         assert!(out.xml.contains("virtio-win.iso"));
         assert!(!out.xml.contains("accel3d='yes'"));
@@ -502,6 +524,32 @@ mod tests {
             start_immediately: true,
             auto_install: Some(crate::win_unattend::WindowsEdition::Pro),
         }
+    }
+
+    #[test]
+    fn windows11_without_enrolled_keys_still_gets_secure_boot_firmware() {
+        // Arch's edk2-ovmf ships Secure Boot firmware but no variant with Microsoft's keys;
+        // asking libvirt for enrolled keys there fails with "Unable to find 'efi' firmware".
+        let caps = HostCapabilities {
+            secure_boot_keys_available: false,
+            ..full_caps()
+        };
+        let out = build_new_vm_xml(
+            &win_spec(true),
+            Path::new("/var/lib/libvirt/images/vking-test-auto.qcow2"),
+            &caps,
+        );
+        validate_xml_syntax(&out.xml).expect("valid XML");
+        assert!(
+            out.xml
+                .contains("<feature enabled='yes' name='secure-boot'/>")
+        );
+        assert!(!out.xml.contains("enrolled-keys"));
+        assert!(
+            out.fallback_notes
+                .iter()
+                .any(|n| n.contains("Microsoft Secure Boot keys"))
+        );
     }
 
     /// `(target dev, bus, boot order)` of every `<disk>` in document order.

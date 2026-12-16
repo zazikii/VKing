@@ -248,6 +248,8 @@ pub struct HostCapabilities {
     pub host_memory_mib: u64,
     pub uefi_available: bool,
     pub secure_boot_available: bool,
+    /// Secure Boot firmware with Microsoft's keys already enrolled (libvirt's `enrolledKeys`).
+    pub secure_boot_keys_available: bool,
     pub virtio_gpu_3d: bool,
     pub virtio_gpu_blob: bool,
     pub dbus_graphics: bool,

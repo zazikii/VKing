@@ -200,7 +200,7 @@ Every default is checked against installed QEMU, libvirt and host GPU driver sup
 
 | Setting | Linux default | Windows 11 default |
 | --- | --- | --- |
-| Machine & firmware | Q35 + UEFI (OVMF) | Q35 + UEFI + Secure Boot (`enrolled-keys`) |
+| Machine & firmware | Q35 + UEFI (OVMF) | Q35 + UEFI + Secure Boot with Microsoft keys (`enrolled-keys`); without such firmware (e.g. Arch's `edk2-ovmf`), Secure Boot firmware without enrolled keys |
 | CPU | `host-passthrough` | `host-passthrough` + Hyper-V enlightenments + `hypervclock` |
 | Disk | VirtIO, dedicated I/O thread, `cache=none`, `io=io_uring` (fallback `native`), `discard=unmap` | Same + optional `virtio-win` driver ISO prompt |
 | Network | VirtIO `vhost` on `default`, `min(vcpus, 8)` queues | VirtIO `vhost` on `default`, `min(vcpus, 8)` queues |
