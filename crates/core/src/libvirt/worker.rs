@@ -674,6 +674,7 @@ fn summarize_domain(dom: &Domain) -> CoreResult<VmSummary> {
         graphics: meta.graphics,
         disk_paths: meta.disk_paths,
         fallback_notes: meta.fallback_notes,
+        auto_install: meta.auto_install,
     })
 }
 

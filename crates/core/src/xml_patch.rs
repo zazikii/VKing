@@ -282,7 +282,7 @@ fn parse_memory_node_mib(node: roxmltree::Node<'_, '_>) -> u64 {
 }
 
 /// Apply multiple non-overlapping byte-range edits in reverse offset order.
-fn apply_splices(xml: &str, mut edits: Vec<(Range<usize>, String)>) -> String {
+pub(crate) fn apply_splices(xml: &str, mut edits: Vec<(Range<usize>, String)>) -> String {
     edits.sort_by_key(|b| std::cmp::Reverse(b.0.start));
     let mut out = xml.to_string();
     for (range, replacement) in edits {
@@ -1063,7 +1063,7 @@ fn insert_into_devices(xml: &str, snippet: &str) -> CoreResult<String> {
 }
 
 /// Expand a node's byte range to consume leading indentation and trailing newline when deleting.
-fn expand_line_range(xml: &str, range: Range<usize>) -> Range<usize> {
+pub(crate) fn expand_line_range(xml: &str, range: Range<usize>) -> Range<usize> {
     let bytes = xml.as_bytes();
     let mut start = range.start;
     while start > 0 && (bytes[start - 1] == b' ' || bytes[start - 1] == b'\t') {

@@ -1,5 +1,6 @@
 //! Core VM management logic for `vmui` (intentionally GTK-free).
 
+pub mod auto_install;
 pub mod backend;
 pub mod capabilities;
 pub mod error;

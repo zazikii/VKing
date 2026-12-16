@@ -575,6 +575,7 @@ pub fn open_create_vm_wizard(
                 enable_venus_experimental: enable_3d && venus_switch.is_active(),
                 rendernode,
                 start_immediately: start_check.is_active(),
+                auto_install: None,
             }
         })
     };

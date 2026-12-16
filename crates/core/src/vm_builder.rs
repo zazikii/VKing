@@ -383,6 +383,7 @@ mod tests {
             enable_venus_experimental: true,
             rendernode: Some("/dev/dri/renderD128".into()),
             start_immediately: true,
+            auto_install: None,
         };
         let out = build_new_vm_xml(
             &spec,
@@ -417,6 +418,7 @@ mod tests {
             enable_venus_experimental: false,
             rendernode: None,
             start_immediately: true,
+            auto_install: None,
         };
         let out = build_new_vm_xml(
             &spec,
@@ -461,6 +463,7 @@ mod tests {
             enable_venus_experimental: false,
             rendernode: None,
             start_immediately: true,
+            auto_install: None,
         };
         let out = build_new_vm_xml(
             &spec,
@@ -512,6 +515,7 @@ mod tests {
             enable_venus_experimental: false,
             rendernode: None,
             start_immediately: true,
+            auto_install: None,
         };
         let out = build_new_vm_xml(
             &spec,
