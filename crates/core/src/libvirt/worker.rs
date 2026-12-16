@@ -30,7 +30,7 @@ use crate::libvirt::parse::{
 use crate::libvirt::stats::StatsTracker;
 use crate::libvirt::stats_schedule::{StatsAction, StatsSchedule};
 use crate::model::{GraphicsKind, SnapshotInfo, UsbHostDevice, VmState, VmSummary};
-use crate::storage::{StorageContext, StorageReport, check_storage_dir};
+use crate::storage::{StorageContext, StorageReport, check_storage_dir, parse_dac_baselabel};
 
 /// How long `virDomainSendKey` holds each key down.
 const SEND_KEY_HOLD_MS: u32 = 60;
@@ -133,9 +133,10 @@ enum WorkerCmd {
         size_gib: u64,
         reply: StdSender<CoreResult<PathBuf>>,
     },
-    HasStoragePool {
+    /// Whether libvirt has a pool for `dir`, and the uid/gid it runs QEMU as.
+    StorageFacts {
         dir: PathBuf,
-        reply: StdSender<CoreResult<bool>>,
+        reply: StdSender<CoreResult<PoolAndQemuIds>>,
     },
     DomainCapabilitiesXml(StdSender<CoreResult<String>>),
     UploadVolume {
@@ -162,6 +163,9 @@ enum WorkerCmd {
     },
     Shutdown,
 }
+
+/// Whether libvirt has a pool for a folder, and QEMU's `(uid, gid)` from its DAC label.
+type PoolAndQemuIds = (bool, Option<(u32, u32)>);
 
 pub struct LibvirtBackend {
     uri: String,
@@ -360,12 +364,12 @@ impl Backend for LibvirtBackend {
 
     fn check_storage_dir(&self, dir: &Path, needed_bytes: u64) -> CoreResult<StorageReport> {
         let pool_dir = dir.to_path_buf();
-        let pool_exists = self.call(|reply| WorkerCmd::HasStoragePool {
+        let (pool_exists, dac_label) = self.call(|reply| WorkerCmd::StorageFacts {
             dir: pool_dir,
             reply,
         })?;
         // File system probing runs here, on the caller's thread, never on the worker.
-        let ctx = StorageContext::for_uri(&self.uri, pool_exists);
+        let ctx = StorageContext::for_libvirt(&self.uri, pool_exists, dac_label);
         Ok(check_storage_dir(dir, needed_bytes, &ctx)?)
     }
 
@@ -721,8 +725,13 @@ fn handle_command(
                 .map_err(CoreError::from);
             let _ = reply.send(res);
         }
-        WorkerCmd::HasStoragePool { dir, reply } => {
-            let _ = reply.send(Ok(find_pool_for_dir(conn, &dir).is_some()));
+        WorkerCmd::StorageFacts { dir, reply } => {
+            let pool_exists = find_pool_for_dir(conn, &dir).is_some();
+            let dac_label = conn
+                .capabilities()
+                .ok()
+                .and_then(|caps| parse_dac_baselabel(&caps));
+            let _ = reply.send(Ok((pool_exists, dac_label)));
         }
         WorkerCmd::UploadVolume {
             pool_dir,

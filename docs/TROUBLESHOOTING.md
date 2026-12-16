@@ -91,8 +91,8 @@ VM disk images (`.qcow2`) on btrfs with CoW enabled suffer heavy random-write fr
 
 Pick the folder in step 2 of the Create VM wizard, or set the default in **Settings → Default VM disk storage directory**. VKing refuses a folder that would break the VM and says why. The usual reasons with a second drive:
 
-- **QEMU can't enter it.** Under `qemu:///system` QEMU runs as its own account (`libvirt-qemu` or `qemu`). Desktops auto-mount drives under `/run/media/<user>`, which only your account may enter, and a `0700` home folder keeps it out too. VKing never opens these folders for QEMU.
-- **The drive is exFAT, FAT or NTFS.** These filesystems store no Linux file owners, so libvirt can't hand the disk file to QEMU's account and QEMU can't write to it. Use ext4, btrfs or xfs for VM disks.
+- **QEMU can't enter it.** Under `qemu:///system` QEMU runs as its own account (`libvirt-qemu` or `qemu`). Desktops auto-mount drives under `/run/media/<user>` (or `/media/<user>` on Debian/Ubuntu), which only your account may enter, and a `0700` home folder keeps it out too. VKing never opens these folders for QEMU.
+- **The drive is exFAT, FAT or NTFS** (also through `ntfs-3g` or `exfat-fuse`). These filesystems store no Linux file owners, so libvirt can't hand the disk file to QEMU's account and QEMU can't write to it. Use ext4, btrfs or xfs for VM disks.
 - **Not enough free space.** The drive needs room for the full disk size, because the `.qcow2` file grows up to it and a full drive pauses the VM.
 
 **Recommended setup:** a Linux filesystem mounted under `/mnt` through `/etc/fstab`, with a folder you own:

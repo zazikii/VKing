@@ -219,9 +219,9 @@ Before a disk is created, VKing checks the folder and refuses it with the reason
 
 - it does not exist, is not a folder, is on a read-only filesystem, or you can't write to it;
 - it has less free space than the full disk size (a `.qcow2` grows up to that size);
-- under `qemu:///system`, QEMU's account (for example `libvirt-qemu`) can't enter it, or the drive is exFAT, FAT or NTFS, which can't hand the disk file to that account.
+- under `qemu:///system`, QEMU's account (the one libvirt reports, for example `libvirt-qemu`) can't enter it, or the drive is exFAT, FAT or NTFS (including `ntfs-3g`/`exfat-fuse` FUSE mounts), which can't hand the disk file to that account.
 
-Drives that your desktop auto-mounts under `/run/media/<user>` fail the QEMU check. Mount the drive under `/mnt` instead ([Troubleshooting](docs/TROUBLESHOOTING.md#vm-disks-on-another-drive)). Libvirt's own `/var/lib/libvirt/images` only gets the read-only and free-space checks, so nothing changes for anyone who keeps the default.
+Drives that your desktop auto-mounts under `/run/media/<user>` or `/media/<user>` fail the QEMU check. Mount the drive under `/mnt` instead ([Troubleshooting](docs/TROUBLESHOOTING.md#vm-disks-on-another-drive)). Libvirt's own `/var/lib/libvirt/images` only gets the read-only and free-space checks. If you keep the default, the one change is that VKing now refuses a disk larger than the free space there.
 
 ## Keyboard shortcuts and CLI
 

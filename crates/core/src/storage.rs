@@ -18,6 +18,11 @@ pub const GIB: u64 = 1 << 30;
 const MAY_EXEC: u32 = 1;
 const MAY_WRITE: u32 = 2;
 
+/// Quote `s` for a POSIX shell command line the user may paste (e.g. into `sudo`).
+pub fn shell_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', r"'\''"))
+}
+
 /// Bytes as GiB with one decimal, e.g. `30.5 GiB`.
 pub fn format_gib(bytes: u64) -> String {
     format!("{:.1} GiB", bytes as f64 / GIB as f64)
@@ -37,13 +42,60 @@ impl QemuAccount {
     /// dedicated account guessed by [`detect_qemu_user`]. `None` for root or an unknown account,
     /// so VKing never refuses a folder on a guess.
     pub fn detect() -> Option<QemuAccount> {
-        let conf = std::fs::read_to_string("/etc/libvirt/qemu.conf").ok();
-        let spec = conf
-            .as_deref()
-            .and_then(parse_qemu_conf_user)
-            .or_else(detect_qemu_user)?;
+        let spec = qemu_user_spec(std::fs::read_to_string("/etc/libvirt/qemu.conf"))?;
         resolve_qemu_account(&spec)
     }
+
+    /// The account for the uid/gid libvirt reports in its DAC security label (what QEMU really
+    /// runs as, including qemu.conf's `group =`). `None` for root.
+    pub fn from_ids(uid: u32, gid: u32) -> Option<QemuAccount> {
+        if uid == 0 {
+            return None;
+        }
+        let name = lookup_user_by_uid(uid).map(|(name, _, _)| name);
+        let gids = name
+            .as_deref()
+            .map_or_else(|| vec![gid], |name| group_list(name, gid));
+        Some(QemuAccount {
+            name: name.unwrap_or_else(|| format!("uid {uid}")),
+            uid,
+            gids,
+        })
+    }
+}
+
+/// The qemu.conf `user` value, or the dedicated-account guess when qemu.conf has none or is
+/// absent. A qemu.conf that exists but can't be read (root-only on some distros) means the
+/// account is unknown: guessing could refuse folders for someone who set `user = "root"`.
+fn qemu_user_spec(conf: std::io::Result<String>) -> Option<String> {
+    match conf {
+        Ok(text) => parse_qemu_conf_user(&text).or_else(detect_qemu_user),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => detect_qemu_user(),
+        Err(_) => None,
+    }
+}
+
+/// `(uid, gid)` from the `dac` security model's `<baselabel>` (`+952:+952`) in libvirt's
+/// capabilities XML.
+pub(crate) fn parse_dac_baselabel(caps_xml: &str) -> Option<(u32, u32)> {
+    let doc = roxmltree::Document::parse(caps_xml).ok()?;
+    let secmodel = doc.descendants().find(|n| {
+        n.has_tag_name("secmodel")
+            && n.children()
+                .any(|c| c.has_tag_name("model") && c.text().map(str::trim) == Some("dac"))
+    })?;
+    let labels: Vec<_> = secmodel
+        .children()
+        .filter(|c| c.has_tag_name("baselabel"))
+        .collect();
+    let label = labels
+        .iter()
+        .find(|l| l.attribute("type") == Some("kvm"))
+        .or(labels.first())?
+        .text()?;
+    let (uid, gid) = label.trim().split_once(':')?;
+    let id = |s: &str| s.trim().trim_start_matches('+').parse::<u32>().ok();
+    Some((id(uid)?, id(gid)?))
 }
 
 /// What libvirt knows about a folder and who will use it.
@@ -59,11 +111,26 @@ impl StorageContext {
     /// Context for the libvirt connection `uri`: only `qemu:///system` runs QEMU as a
     /// separate account.
     pub fn for_uri(uri: &str, libvirt_pool_exists: bool) -> StorageContext {
+        Self::for_libvirt(uri, libvirt_pool_exists, None)
+    }
+
+    /// Like [`Self::for_uri`], preferring the uid/gid libvirt itself reports for QEMU
+    /// (see [`QemuAccount::from_ids`]) over reading qemu.conf.
+    pub fn for_libvirt(
+        uri: &str,
+        libvirt_pool_exists: bool,
+        dac_label: Option<(u32, u32)>,
+    ) -> StorageContext {
+        let qemu_account = if uri == "qemu:///system" {
+            dac_label.map_or_else(QemuAccount::detect, |(uid, gid)| {
+                QemuAccount::from_ids(uid, gid)
+            })
+        } else {
+            None
+        };
         StorageContext {
             libvirt_pool_exists,
-            qemu_account: (uri == "qemu:///system")
-                .then(QemuAccount::detect)
-                .flatten(),
+            qemu_account,
         }
     }
 }
@@ -491,10 +558,17 @@ fn foreign_fs_name(path: &Path) -> Option<&'static str> {
         return None;
     }
     #[allow(clippy::unnecessary_cast)]
-    match buf.f_type as i64 {
+    foreign_fs_from_magic(buf.f_type as i64)
+}
+
+fn foreign_fs_from_magic(magic: i64) -> Option<&'static str> {
+    match magic {
         0x2011_BAB0 => Some("exFAT"),
         0x4d44 => Some("FAT"),
         0x7366_746e | 0x5346_544e => Some("NTFS"),
+        // ntfs-3g and exfat-fuse: ownership is faked, so libvirt's chown "succeeds" but QEMU
+        // still gets only what the mount options allow.
+        0x6573_5546 => Some("a FUSE filesystem (such as ntfs-3g)"),
         _ => None,
     }
 }
@@ -939,6 +1013,52 @@ mod tests {
         assert_eq!(parse_qemu_conf_user("user_x = \"y\"\n"), None);
         assert_eq!(resolve_qemu_account("+0"), None);
         assert_eq!(resolve_qemu_account("root"), None);
+    }
+
+    #[test]
+    fn dac_baselabel_gives_qemus_uid_and_gid() {
+        let caps = "<capabilities><host>\
+            <secmodel><model>none</model><doi>0</doi></secmodel>\
+            <secmodel><model>dac</model><doi>0</doi>\
+            <baselabel type='kvm'>+952:+990</baselabel>\
+            <baselabel type='qemu'>+952:+990</baselabel></secmodel>\
+            </host></capabilities>";
+        assert_eq!(parse_dac_baselabel(caps), Some((952, 990)));
+        assert_eq!(
+            parse_dac_baselabel("<capabilities><host></host></capabilities>"),
+            None
+        );
+    }
+
+    #[test]
+    fn account_from_libvirt_ids_skips_root() {
+        assert_eq!(QemuAccount::from_ids(0, 0), None);
+        let account = QemuAccount::from_ids(4_000_042, 4_000_043).expect("non-root account");
+        assert_eq!(account.uid, 4_000_042);
+        assert!(account.gids.contains(&4_000_043));
+    }
+
+    #[test]
+    fn unreadable_qemu_conf_means_unknown_account() {
+        let denied = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        assert_eq!(qemu_user_spec(Err(denied)), None);
+        assert_eq!(
+            qemu_user_spec(Ok("user = \"+0\"\n".into())).as_deref(),
+            Some("+0")
+        );
+    }
+
+    #[test]
+    fn fuse_drives_count_as_foreign() {
+        assert!(foreign_fs_from_magic(0x6573_5546).is_some());
+        assert_eq!(foreign_fs_from_magic(0x2011_BAB0), Some("exFAT"));
+        assert_eq!(foreign_fs_from_magic(0xEF53), None);
+    }
+
+    #[test]
+    fn shell_quote_escapes_single_quotes() {
+        assert_eq!(shell_quote("/mnt/vms"), "'/mnt/vms'");
+        assert_eq!(shell_quote("/mnt/it's"), r"'/mnt/it'\''s'");
     }
 
     #[test]

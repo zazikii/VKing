@@ -14,7 +14,7 @@ use gtk4::{
 };
 use vmui_core::capabilities::probe_host_capabilities;
 use vmui_core::settings::AppSettings;
-use vmui_core::storage::{GIB, StorageReport, format_gib};
+use vmui_core::storage::{GIB, StorageReport, format_gib, shell_quote};
 use vmui_core::vm_builder::build_new_vm_xml;
 use vmui_core::win_unattend::WindowsEdition;
 use vmui_core::{APP_NAME, Backend, CreateVmSpec, GuestOs, HostCapabilities};
@@ -759,7 +759,7 @@ pub fn open_create_vm_wizard(
                     ));
                 }
                 if let Some(l) = btrfs_cmd_w.upgrade() {
-                    l.set_text(&format!("sudo chattr +C '{folder}'"));
+                    l.set_text(&format!("sudo chattr +C {}", shell_quote(&folder)));
                 }
                 let generated = build_new_vm_xml(&spec, &preview_disk, &caps);
                 let display_summary = if generated.xml.contains("<gl enable='yes'") {

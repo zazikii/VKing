@@ -219,6 +219,13 @@ pub fn open_settings_dialog(
     storage_hint.set_wrap(true);
     storage_hint.set_xalign(0.0);
     defaults_card.append(&storage_hint);
+    let storage_error = Label::new(None);
+    storage_error.add_css_class("error-banner");
+    storage_error.set_wrap(true);
+    storage_error.set_xalign(0.0);
+    storage_error.set_selectable(true);
+    storage_error.set_visible(false);
+    defaults_card.append(&storage_error);
 
     let res_row = GtkBox::new(Orientation::Horizontal, 16);
     let (vcpu_box, vcpu_spin) = labeled_spin(
@@ -355,6 +362,8 @@ pub fn open_settings_dialog(
     save_status_lbl.add_css_class("text-secondary");
     save_status_lbl.set_hexpand(true);
     save_status_lbl.set_halign(Align::Start);
+    save_status_lbl.set_wrap(true);
+    save_status_lbl.set_xalign(0.0);
 
     let save_btn = Button::with_label("Save Settings");
     save_btn.add_css_class("primary-action");
@@ -410,8 +419,12 @@ pub fn open_settings_dialog(
         let st = Rc::clone(&settings_state);
         let status_w = save_status_lbl.downgrade();
         let save_w = save_btn.downgrade();
+        let storage_err_w = storage_error.downgrade();
         let uri = uri.clone();
         save_btn.connect_clicked(move |_| {
+            if let Some(l) = storage_err_w.upgrade() {
+                l.set_visible(false);
+            }
             let next = collect();
             if next.default_storage_dir == st.borrow().default_storage_dir {
                 store_settings(&st, next, &status_w);
@@ -438,6 +451,7 @@ pub fn open_settings_dialog(
             let st = Rc::clone(&st);
             let status_w = status_w.clone();
             let save_w = save_w.clone();
+            let storage_err_w = storage_err_w.clone();
             glib::spawn_future_local(async move {
                 let Ok(res) = rx.recv().await else { return };
                 if let Some(b) = save_w.upgrade() {
@@ -446,8 +460,12 @@ pub fn open_settings_dialog(
                 match res {
                     Ok(_) => store_settings(&st, next, &status_w),
                     Err(e) => {
+                        if let Some(l) = storage_err_w.upgrade() {
+                            l.set_text(&e);
+                            l.set_visible(true);
+                        }
                         if let Some(l) = status_w.upgrade() {
-                            l.set_text(&format!("Not saved: {e}"));
+                            l.set_text("Not saved: the disk folder can't be used.");
                         }
                     }
                 }
