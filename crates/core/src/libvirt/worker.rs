@@ -441,9 +441,11 @@ fn worker_main(
 
     // Emit initial domain list immediately.
     if let Ok(list) = collect_vm_summaries(&conn) {
-        let any_active = list.iter().any(|vm| vm.state.is_active());
-        let _ = event_tx.try_send(BackendEvent::DomainListUpdated(list));
-        schedule.set_any_active(any_active, Instant::now());
+        let mut published = None;
+        publish_vm_list(list, &event_tx, &mut published);
+        if let Some(any_active) = published {
+            schedule.set_any_active(any_active, Instant::now());
+        }
     }
 
     'worker: loop {
@@ -460,6 +462,8 @@ fn worker_main(
             },
         };
 
+        // Whether any VM is active in the latest list published while handling this command.
+        let mut published = None;
         if let Some(cmd) = cmd {
             match cmd {
                 WorkerCmd::Shutdown => break,
@@ -477,23 +481,22 @@ fn worker_main(
                         match next {
                             WorkerCmd::LifecycleSignal(_) => {}
                             WorkerCmd::Shutdown => break 'worker,
-                            other => handle_command(&conn, other, &event_tx),
+                            other => handle_command(&conn, other, &event_tx, &mut published),
                         }
                     }
                     match collect_vm_summaries(&conn) {
-                        Ok(list) => {
-                            let any_active = list.iter().any(|vm| vm.state.is_active());
-                            let _ = event_tx.try_send(BackendEvent::DomainListUpdated(list));
-                            let action = schedule.set_any_active(any_active, Instant::now());
-                            apply_stats_action(action, &conn, &mut stats_tracker, &event_tx);
-                        }
+                        Ok(list) => publish_vm_list(list, &event_tx, &mut published),
                         Err(e) => {
                             let _ = event_tx.try_send(BackendEvent::BackendError(e.to_string()));
                         }
                     }
                 }
-                other => handle_command(&conn, other, &event_tx),
+                other => handle_command(&conn, other, &event_tx, &mut published),
             }
+        }
+        if let Some(any_active) = published {
+            let action = schedule.set_any_active(any_active, Instant::now());
+            apply_stats_action(action, &conn, &mut stats_tracker, &event_tx);
         }
 
         if schedule.take_due(Instant::now()) {
@@ -535,7 +538,13 @@ fn apply_stats_action(
     }
 }
 
-fn handle_command(conn: &Connect, cmd: WorkerCmd, event_tx: &Sender<BackendEvent>) {
+/// Run one command. When it publishes a VM list, `published` is set to whether any VM is active.
+fn handle_command(
+    conn: &Connect,
+    cmd: WorkerCmd,
+    event_tx: &Sender<BackendEvent>,
+    published: &mut Option<bool>,
+) {
     match cmd {
         WorkerCmd::ListVms(reply) => {
             let _ = reply.send(collect_vm_summaries(conn));
@@ -572,19 +581,19 @@ fn handle_command(conn: &Connect, cmd: WorkerCmd, event_tx: &Sender<BackendEvent
             if res.is_ok()
                 && let Ok(list) = collect_vm_summaries(conn)
             {
-                let _ = event_tx.try_send(BackendEvent::DomainListUpdated(list));
+                publish_vm_list(list, event_tx, published);
             }
             let _ = reply.send(res);
         }
         WorkerCmd::StartVm { uuid, reply } => {
             let res = start_domain_impl(conn, &uuid);
-            push_refresh_on_ok(conn, &res, event_tx);
+            push_refresh_on_ok(conn, &res, event_tx, published);
             let _ = reply.send(res);
         }
         WorkerCmd::ShutdownVm { uuid, reply } => {
             let res =
                 lookup_domain(conn, &uuid).and_then(|d| d.shutdown().map_err(CoreError::from));
-            push_refresh_on_ok(conn, &res, event_tx);
+            push_refresh_on_ok(conn, &res, event_tx, published);
             let _ = reply.send(res);
         }
         WorkerCmd::RebootVm { uuid, reply } => {
@@ -593,28 +602,28 @@ fn handle_command(conn: &Connect, cmd: WorkerCmd, event_tx: &Sender<BackendEvent
         }
         WorkerCmd::PauseVm { uuid, reply } => {
             let res = lookup_domain(conn, &uuid).and_then(|d| d.suspend().map_err(CoreError::from));
-            push_refresh_on_ok(conn, &res, event_tx);
+            push_refresh_on_ok(conn, &res, event_tx, published);
             let _ = reply.send(res);
         }
         WorkerCmd::ResumeVm { uuid, reply } => {
             let res = lookup_domain(conn, &uuid).and_then(|d| d.resume().map_err(CoreError::from));
-            push_refresh_on_ok(conn, &res, event_tx);
+            push_refresh_on_ok(conn, &res, event_tx, published);
             let _ = reply.send(res);
         }
         WorkerCmd::SaveVmState { uuid, reply } => {
             let res =
                 lookup_domain(conn, &uuid).and_then(|d| d.managed_save(0).map_err(CoreError::from));
-            push_refresh_on_ok(conn, &res, event_tx);
+            push_refresh_on_ok(conn, &res, event_tx, published);
             let _ = reply.send(res);
         }
         WorkerCmd::ForceOffVm { uuid, reply } => {
             let res = lookup_domain(conn, &uuid).and_then(|d| d.destroy().map_err(CoreError::from));
-            push_refresh_on_ok(conn, &res, event_tx);
+            push_refresh_on_ok(conn, &res, event_tx, published);
             let _ = reply.send(res);
         }
         WorkerCmd::DeleteVm { uuid, opts, reply } => {
             let res = delete_domain_impl(conn, &uuid, &opts);
-            push_refresh_on_ok(conn, &res, event_tx);
+            push_refresh_on_ok(conn, &res, event_tx, published);
             let _ = reply.send(res);
         }
         WorkerCmd::OpenGraphics { uuid, reply } => {
@@ -652,7 +661,7 @@ fn handle_command(conn: &Connect, cmd: WorkerCmd, event_tx: &Sender<BackendEvent
                 let snap = Domain::lookup_snapshot_by_name(&dom, &snapshot_name, 0)?;
                 snap.revert(0).map_err(CoreError::from)
             });
-            push_refresh_on_ok(conn, &res, event_tx);
+            push_refresh_on_ok(conn, &res, event_tx, published);
             let _ = reply.send(res);
         }
         WorkerCmd::DeleteSnapshot {
@@ -743,19 +752,35 @@ fn handle_command(conn: &Connect, cmd: WorkerCmd, event_tx: &Sender<BackendEvent
                 )
                 .map_err(CoreError::from)
             });
-            push_refresh_on_ok(conn, &res, event_tx);
+            push_refresh_on_ok(conn, &res, event_tx, published);
             let _ = reply.send(res);
         }
         WorkerCmd::SetStatsVisible(_) | WorkerCmd::LifecycleSignal(_) | WorkerCmd::Shutdown => {}
     }
 }
 
-fn push_refresh_on_ok(conn: &Connect, res: &CoreResult<()>, event_tx: &Sender<BackendEvent>) {
+fn push_refresh_on_ok(
+    conn: &Connect,
+    res: &CoreResult<()>,
+    event_tx: &Sender<BackendEvent>,
+    published: &mut Option<bool>,
+) {
     if res.is_ok()
         && let Ok(list) = collect_vm_summaries(conn)
     {
-        let _ = event_tx.try_send(BackendEvent::DomainListUpdated(list));
+        publish_vm_list(list, event_tx, published);
     }
+}
+
+/// Send a fresh VM list to the UI and record in `published` whether any VM in it is active, so
+/// the stats schedule follows every list the worker publishes (with or without lifecycle events).
+fn publish_vm_list(
+    list: Vec<VmSummary>,
+    event_tx: &Sender<BackendEvent>,
+    published: &mut Option<bool>,
+) {
+    *published = Some(list.iter().any(|vm| vm.state.is_active()));
+    let _ = event_tx.try_send(BackendEvent::DomainListUpdated(list));
 }
 
 fn lookup_domain(conn: &Connect, uuid: &str) -> CoreResult<Domain> {
@@ -1327,6 +1352,61 @@ fn delete_volume_impl(conn: &Connect, path: &Path) -> CoreResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Without a lifecycle subscription, the lists that user commands publish are the worker's
+    /// only news about VMs starting or stopping, so each one must reach the stats schedule.
+    #[test]
+    fn every_published_vm_list_reports_whether_a_vm_is_active() {
+        let conn = Connect::open(Some("test:///default")).expect("connect");
+        let (event_tx, event_rx) = async_channel::unbounded();
+        let run = |cmd: WorkerCmd| -> (Option<bool>, Option<bool>) {
+            let mut published = None;
+            handle_command(&conn, cmd, &event_tx, &mut published);
+            let sent = match event_rx.try_recv() {
+                Ok(BackendEvent::DomainListUpdated(list)) => {
+                    Some(list.iter().any(|vm| vm.state.is_active()))
+                }
+                _ => None,
+            };
+            (published, sent)
+        };
+
+        let xml = "<domain type='test'><name>vking-stats-wiring</name>\
+                   <memory unit='MiB'>256</memory><vcpu>1</vcpu>\
+                   <os><type arch='x86_64'>hvm</type></os></domain>";
+        let (reply, define_rx) = mpsc::channel();
+        let (published, sent) = run(WorkerCmd::DefineVmXml {
+            xml: xml.to_string(),
+            validate: false,
+            reply,
+        });
+        let uuid = define_rx.recv().unwrap().expect("define").uuid;
+        assert!(sent.is_some());
+        assert_eq!(published, sent);
+
+        let (reply, _rx) = mpsc::channel();
+        let (published, sent) = run(WorkerCmd::StartVm {
+            uuid: uuid.clone(),
+            reply,
+        });
+        assert_eq!(sent, Some(true));
+        assert_eq!(published, Some(true));
+
+        let (reply, _rx) = mpsc::channel();
+        let (published, sent) = run(WorkerCmd::ForceOffVm {
+            uuid: uuid.clone(),
+            reply,
+        });
+        assert!(sent.is_some());
+        assert_eq!(published, sent);
+
+        let (reply, _rx) = mpsc::channel();
+        assert_eq!(run(WorkerCmd::ListVms(reply)), (None, None));
+
+        if let Ok(dom) = conn.lookup_domain_by_uuid_string(&uuid) {
+            let _ = dom.undefine();
+        }
+    }
 
     #[test]
     fn vnc_tcp_fallback_only_dials_loopback_hosts() {
