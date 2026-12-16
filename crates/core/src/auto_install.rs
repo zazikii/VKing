@@ -293,8 +293,19 @@ pub const KEY_ENTER: u32 = 28;
 /// How long after a live first start VKing keeps pressing Enter at the boot prompt.
 pub const BOOT_KEY_WINDOW_SECS: u64 = 40;
 
-/// Popup confirmed: build the answer file, upload it as an ISO next to the VM disk, attach it
-/// and mark the VM `ready`. Returns the answer disc path.
+/// Where the answer disc goes: next to the VM disk, unless that drive is exFAT/FAT/NTFS
+/// (`foreign_fs`). Those drives ignore the disc's 0600 mode, so the password would be readable
+/// by every account, and libvirt can't even create the file there (it can't set its owner).
+/// libvirt's own folder keeps it private instead.
+fn answer_media_dir(disk_dir: &Path, foreign_fs: Option<&str>) -> PathBuf {
+    match foreign_fs {
+        Some(_) => PathBuf::from(crate::capabilities::DEFAULT_STORAGE_DIR),
+        None => disk_dir.to_path_buf(),
+    }
+}
+
+/// Popup confirmed: build the answer file, upload it as an ISO next to the VM disk (see
+/// [`answer_media_dir`]), attach it and mark the VM `ready`. Returns the answer disc path.
 pub fn prepare_auto_install(
     backend: &dyn Backend,
     uuid: &str,
@@ -356,7 +367,8 @@ pub fn prepare_auto_install(
             build_autounattend_xml(&cfg).as_bytes(),
         )
     };
-    let media = backend.upload_volume(&pool_dir, &format!("{vm_name}-autounattend.iso"), iso)?;
+    let media_dir = answer_media_dir(&pool_dir, crate::storage::foreign_fs_name(&pool_dir));
+    let media = backend.upload_volume(&media_dir, &format!("{vm_name}-autounattend.iso"), iso)?;
 
     let ready = AutoInstallInfo {
         state: AutoInstallState::Ready,
@@ -981,6 +993,17 @@ mod prepare_tests {
         assert!(defined[0].contains("<source file='/pool/win-fake-autounattend.iso'/>"));
         assert!(!defined[0].contains(PASSWORD), "password only on the disc");
         assert!(fake.deleted.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn answer_disc_avoids_drives_that_cannot_keep_it_private() {
+        let disk_dir = Path::new("/run/media/me/USB/VMs");
+        // exFAT ignores the disc's 0600 mode (and libvirt can't create it there at all).
+        assert_eq!(
+            answer_media_dir(disk_dir, Some("exFAT")),
+            Path::new(crate::capabilities::DEFAULT_STORAGE_DIR)
+        );
+        assert_eq!(answer_media_dir(disk_dir, None), disk_dir);
     }
 
     #[test]

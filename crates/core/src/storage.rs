@@ -549,7 +549,7 @@ fn statvfs(path: &Path) -> Option<libc::statvfs> {
 }
 
 /// File systems that can't store Linux file owners, so libvirt can't give a disk to QEMU.
-fn foreign_fs_name(path: &Path) -> Option<&'static str> {
+pub(crate) fn foreign_fs_name(path: &Path) -> Option<&'static str> {
     let cpath = c_path(path)?;
     // SAFETY: an all-zero `statfs` is valid memory for the kernel to fill.
     let mut buf: libc::statfs = unsafe { std::mem::zeroed() };
