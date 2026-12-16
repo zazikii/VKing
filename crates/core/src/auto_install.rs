@@ -9,10 +9,15 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::backend::Backend;
 use crate::error::{CoreError, CoreResult};
+use crate::iso9660::{build_single_file_iso, read_volume_id};
 use crate::libvirt::parse::xml_escape;
 use crate::model::{VmState, VmSummary};
-use crate::win_unattend::WindowsEdition;
+use crate::win_unattend::{
+    UnattendConfig, WindowsAccount, WindowsEdition, build_autounattend_xml, derive_computer_name,
+    host_locale, host_windows_time_zone, language_from_volume_id,
+};
 use crate::xml_patch::{apply_splices, expand_line_range};
 
 /// XML namespace of VKing's auto-install metadata element.
@@ -281,6 +286,252 @@ pub fn plan_auto_install_actions(
             }
         })
         .collect()
+}
+
+/// Linux input keycode for Enter (`KEY_ENTER`).
+pub const KEY_ENTER: u32 = 28;
+/// How long after a live first start VKing keeps pressing Enter at the boot prompt.
+pub const BOOT_KEY_WINDOW_SECS: u64 = 40;
+
+/// Popup confirmed: build the answer file, upload it as an ISO next to the VM disk, attach it
+/// and mark the VM `ready`. Returns the answer disc path.
+pub fn prepare_auto_install(
+    backend: &dyn Backend,
+    uuid: &str,
+    account: WindowsAccount,
+) -> CoreResult<PathBuf> {
+    let xml = backend.get_vm_xml(uuid, true)?;
+    let info = parse_auto_install(&xml)
+        .filter(|i| i.state == AutoInstallState::Pending)
+        .ok_or_else(|| {
+            CoreError::Other("This VM is not waiting for an automatic Windows install.".into())
+        })?;
+
+    let doc = parse_doc(&xml)?;
+    let vm_name = doc
+        .root_element()
+        .children()
+        .find(|n| n.has_tag_name("name"))
+        .and_then(|n| n.text())
+        .ok_or_else(|| CoreError::Xml("missing <name>".into()))?
+        .to_string();
+    let (_, disk_nodes) = disks(&doc)?;
+    let system_disk = disk_nodes
+        .iter()
+        .find(|d| d.attribute("device").unwrap_or("disk") == "disk")
+        .ok_or_else(|| CoreError::Other("The VM has no system disk to install to.".into()))?;
+    let disk_path = child_attr(*system_disk, "source", "file")
+        .ok_or_else(|| CoreError::Other("The VM's system disk has no file path.".into()))?;
+    let pool_dir = Path::new(disk_path)
+        .parent()
+        .ok_or_else(|| CoreError::Other("The VM's system disk has no directory.".into()))?
+        .to_path_buf();
+    let virtio_drivers = child_attr(*system_disk, "target", "bus") == Some("virtio");
+    let installer_iso = disk_nodes
+        .iter()
+        .find(|d| {
+            d.attribute("device") == Some("cdrom") && child_attr(**d, "boot", "order") == Some("2")
+        })
+        .and_then(|d| child_attr(*d, "source", "file"));
+    let ui_language = installer_iso
+        .and_then(|path| std::fs::File::open(path).ok())
+        .and_then(|mut file| read_volume_id(&mut file).ok())
+        .and_then(|label| language_from_volume_id(&label))
+        .unwrap_or_else(host_locale);
+
+    let computer_name = derive_computer_name(&vm_name, &account.username);
+    let iso = {
+        let cfg = UnattendConfig {
+            edition: info.edition,
+            account,
+            computer_name,
+            ui_language,
+            locale: host_locale(),
+            time_zone: host_windows_time_zone().to_string(),
+            virtio_drivers,
+        };
+        build_single_file_iso(
+            "AUTOUNATTEND",
+            "autounattend.xml",
+            build_autounattend_xml(&cfg).as_bytes(),
+        )
+    };
+    let media = backend.upload_volume(&pool_dir, &format!("{vm_name}-autounattend.iso"), iso)?;
+
+    let ready = AutoInstallInfo {
+        state: AutoInstallState::Ready,
+        edition: info.edition,
+        media: Some(media.clone()),
+    };
+    let defined = attach_answer_media(&xml, &media)
+        .and_then(|x| set_auto_install_in_xml(&x, Some(&ready)))
+        .and_then(|x| define_validated(backend, &x));
+    if let Err(e) = defined {
+        // Never leave the password-bearing disc behind when the VM could not be updated.
+        let _ = backend.delete_volume(&media);
+        return Err(e);
+    }
+    Ok(media)
+}
+
+/// Define with `VIR_DOMAIN_DEFINE_VALIDATE`, retrying without it only where libvirt reports
+/// the flag as unsupported (`test:///default`).
+fn define_validated(backend: &dyn Backend, xml: &str) -> CoreResult<()> {
+    match backend.define_vm_xml(xml, true) {
+        Ok(_) => Ok(()),
+        Err(e) if e.to_string().contains("unsupported flags") => {
+            backend.define_vm_xml(xml, false).map(|_| ())
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// The VM booted with the answer disc: record `installing` (live and persistent).
+pub fn mark_installing(backend: &dyn Backend, uuid: &str) -> CoreResult<()> {
+    let xml = backend.get_vm_xml(uuid, true)?;
+    let mut info = parse_auto_install(&xml).ok_or_else(|| {
+        CoreError::Other("No automatic Windows install is recorded for this VM.".into())
+    })?;
+    if info.state == AutoInstallState::Installing {
+        return Ok(());
+    }
+    info.state = AutoInstallState::Installing;
+    backend.set_metadata_element(
+        uuid,
+        AUTO_INSTALL_NS,
+        AUTO_INSTALL_PREFIX,
+        Some(auto_install_bare_element_xml(&info)),
+    )
+}
+
+/// The VM shut off after installing: detach and delete the answer disc, drop the metadata.
+pub fn finish_auto_install(backend: &dyn Backend, uuid: &str) -> CoreResult<()> {
+    let xml = backend.get_vm_xml(uuid, true)?;
+    let Some(info) = parse_auto_install(&xml) else {
+        return Ok(()); // already finished
+    };
+    if info.state != AutoInstallState::Installing {
+        return Err(CoreError::Other(format!(
+            "Automatic install is '{}', not 'installing'; leaving the answer disc in place.",
+            info.state.as_str()
+        )));
+    }
+    let mut patched = set_auto_install_in_xml(&xml, None)?;
+    if let Some(media) = &info.media {
+        patched = detach_answer_media(&patched, media)?;
+    }
+    define_validated(backend, &patched)?;
+    if let Some(media) = &info.media {
+        backend.delete_volume(media).map_err(|_| {
+            CoreError::Other(format!(
+                "Could not delete the Windows answer-file disc at {}. Delete it manually: \
+                 it contains the account password.",
+                media.display()
+            ))
+        })?;
+    }
+    Ok(())
+}
+
+/// Press Enter once per second for [`BOOT_KEY_WINDOW_SECS`] so the Windows installer's UEFI
+/// "Press any key to boot from CD or DVD" prompt continues. Blocking; run off the UI thread.
+pub fn send_boot_keypresses(backend: &dyn Backend, uuid: &str) {
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    for _ in 2..BOOT_KEY_WINDOW_SECS {
+        if let Err(e) = backend.send_key(uuid, vec![KEY_ENTER]) {
+            tracing::debug!(uuid, "stopped boot key presses: {e}");
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_secs(1));
+    }
+}
+
+#[cfg(test)]
+mod libvirt_tests {
+    use super::*;
+    use crate::backend::DeleteOptions;
+    use crate::libvirt::LibvirtBackend;
+
+    fn define(backend: &LibvirtBackend, name: &str, metadata: &str, extra_devices: &str) -> String {
+        let xml = format!(
+            "<domain type='test'>\n  <name>{name}</name>\n  <metadata>\n    {metadata}\n  </metadata>\n  <memory unit='MiB'>512</memory>\n  <os>\n    <type arch='x86_64'>hvm</type>\n  </os>\n  <devices>\n{extra_devices}  </devices>\n</domain>\n"
+        );
+        backend.define_vm_xml(&xml, false).expect("define").uuid
+    }
+
+    fn cleanup(backend: &LibvirtBackend, uuid: &str) {
+        let _ = backend.delete_vm(uuid, DeleteOptions::default());
+    }
+
+    fn current(backend: &LibvirtBackend, uuid: &str) -> Option<AutoInstallInfo> {
+        parse_auto_install(&backend.get_vm_xml(uuid, true).expect("xml"))
+    }
+
+    #[test]
+    fn metadata_element_round_trip_on_test_driver() {
+        let backend = LibvirtBackend::connect("test:///default").expect("connect");
+        let uuid = define(&backend, "vking-test-ai-meta", "", "");
+        backend
+            .set_metadata_element(
+                &uuid,
+                AUTO_INSTALL_NS,
+                AUTO_INSTALL_PREFIX,
+                Some("<auto-install state='ready' edition='pro' media='/x.iso'/>".into()),
+            )
+            .expect("set metadata");
+        assert_eq!(
+            current(&backend, &uuid).map(|i| i.state),
+            Some(AutoInstallState::Ready)
+        );
+        mark_installing(backend.as_ref(), &uuid).expect("mark installing");
+        let info = current(&backend, &uuid).expect("still present");
+        assert_eq!(info.state, AutoInstallState::Installing);
+        assert_eq!(info.media.as_deref(), Some(Path::new("/x.iso")));
+        backend
+            .set_metadata_element(&uuid, AUTO_INSTALL_NS, AUTO_INSTALL_PREFIX, None)
+            .expect("remove metadata");
+        assert_eq!(current(&backend, &uuid), None);
+        cleanup(&backend, &uuid);
+    }
+
+    #[test]
+    fn delete_missing_volume_is_ok() {
+        let backend = LibvirtBackend::connect("test:///default").expect("connect");
+        backend
+            .delete_volume(Path::new("/nonexistent/vking.iso"))
+            .expect("missing volume is not an error");
+    }
+
+    #[test]
+    fn prepare_requires_pending() {
+        let backend = LibvirtBackend::connect("test:///default").expect("connect");
+        let uuid = define(&backend, "vking-test-ai-prep", "", "");
+        let account = crate::win_unattend::validate_account("alex", "pw", "pw").unwrap();
+        let err = prepare_auto_install(backend.as_ref(), &uuid, account).unwrap_err();
+        assert!(err.to_string().contains("not waiting"), "{err}");
+        cleanup(&backend, &uuid);
+    }
+
+    #[test]
+    fn finish_detaches_media_and_clears_metadata() {
+        let backend = LibvirtBackend::connect("test:///default").expect("connect");
+        let media = "/nonexistent/vking-test-ai-finish-autounattend.iso";
+        let uuid = define(
+            &backend,
+            "vking-test-ai-finish",
+            &format!(
+                "<vking:auto-install xmlns:vking='{AUTO_INSTALL_NS}' state='installing' edition='pro' media='{media}'/>"
+            ),
+            &format!(
+                "    <disk type='file' device='cdrom'>\n      <source file='{media}'/>\n      <target dev='sdc' bus='sata'/>\n      <readonly/>\n    </disk>\n"
+            ),
+        );
+        finish_auto_install(backend.as_ref(), &uuid).expect("finish");
+        let xml = backend.get_vm_xml(&uuid, true).unwrap();
+        assert!(parse_auto_install(&xml).is_none());
+        assert!(!xml.contains(media));
+        cleanup(&backend, &uuid);
+    }
 }
 
 #[cfg(test)]
