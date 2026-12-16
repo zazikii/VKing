@@ -10,6 +10,7 @@ pub mod settings;
 pub mod setup_check;
 pub mod updater;
 pub mod vm_builder;
+pub mod win_unattend;
 pub mod xml_patch;
 
 /// Application name kept in a single constant so renaming touches one place.
