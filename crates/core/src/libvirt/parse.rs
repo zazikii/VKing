@@ -144,7 +144,14 @@ pub fn parse_domain_meta(xml: &str) -> ParsedDomainMeta {
         }
     }
 
-    if meta.is_windows_hint && !meta.has_3d_accel {
+    // VMs VKing created already carry the same notice in their own notes.
+    if meta.is_windows_hint
+        && !meta.has_3d_accel
+        && !meta
+            .fallback_notes
+            .iter()
+            .any(|n| n.contains("3D acceleration"))
+    {
         meta.fallback_notes.push(
             "Windows guest: 3D acceleration is disabled by default (virtio-gpu 3D lacks verified Windows drivers).".into(),
         );
@@ -200,6 +207,25 @@ pub fn is_unix_dbus_address(address: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_3d_note_is_not_repeated() {
+        let xml = "<domain type='kvm'><name>win</name>\
+            <metadata><vmui:meta xmlns:vmui='https://zaziki.dev/xmlns/vmui/1'>\
+              <vmui:fallback-note>Windows 11 guest: 3D acceleration is disabled by default \
+              (no verified Windows virtio-gpu 3D driver).</vmui:fallback-note>\
+            </vmui:meta></metadata>\
+            <features><hyperv mode='custom'><relaxed state='on'/></hyperv></features>\
+            <devices><video><model type='virtio'/></video></devices></domain>";
+        let meta = parse_domain_meta(xml);
+        assert!(meta.is_windows_hint);
+        let notes_3d = meta
+            .fallback_notes
+            .iter()
+            .filter(|n| n.contains("3D acceleration"))
+            .count();
+        assert_eq!(notes_3d, 1, "{:?}", meta.fallback_notes);
+    }
 
     #[test]
     fn dbus_display_address_precheck_accepts_only_single_unix_transport() {

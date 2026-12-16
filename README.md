@@ -196,7 +196,7 @@ Full transport details are in [docs/DISPLAY.md](docs/DISPLAY.md).
 
 ## VM defaults and compatibility
 
-Every default is checked against installed QEMU, libvirt and host GPU driver support; unsupported features fall back to the next best option and embed a visible `<vmui:fallback-note>` in VM details.
+Every default is checked against installed QEMU, libvirt and host GPU driver support; unsupported features fall back to the next best option and record a `<vmui:fallback-note>`, listed under **Notes (n)** in the VM's title row.
 
 | Setting | Linux default | Windows 11 default |
 | --- | --- | --- |

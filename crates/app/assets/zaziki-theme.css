@@ -321,6 +321,33 @@ listbox.vm-list > row:selected {
     padding: 8px 12px;
 }
 
+/* Title-row "Notes (n)" button: styled like the tab buttons, in the warning colour. */
+menubutton.notes-btn > button {
+    background-color: transparent;
+    border-color: transparent;
+    color: @status_paused;
+    border-radius: 6px;
+    padding: 5px 12px;
+}
+
+menubutton.notes-btn > button:hover {
+    background-color: rgba(201, 154, 75, 0.10);
+}
+
+/* Popovers are their own surface: they don't inherit the `window` colours and font. */
+popover.notes-popover > contents,
+popover.notes-popover > arrow {
+    background-color: @bg_elevated;
+    border: 1px solid @border_strong;
+}
+
+popover.notes-popover > contents {
+    color: @text_primary;
+    border-radius: 8px;
+    font-family: "M PLUS 1p", "Noto Sans", sans-serif;
+    font-size: 13px;
+}
+
 .warn-banner {
     background-color: rgba(201, 154, 75, 0.10);
     border: 1px solid rgba(201, 154, 75, 0.32);

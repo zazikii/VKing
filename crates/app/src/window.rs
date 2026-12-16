@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 use gtk4::prelude::*;
 use gtk4::{
     Align, Application, ApplicationWindow, Box as GtkBox, Button, EventControllerKey, Image, Label,
-    ListBox, Orientation, Paned, ScrolledWindow, SearchEntry, SelectionMode, Stack,
-    StackTransitionType, gdk, glib,
+    ListBox, MenuButton, Orientation, Paned, Popover, ScrolledWindow, SearchEntry, SelectionMode,
+    Stack, StackTransitionType, gdk, glib,
 };
 use tracing::{info, warn};
 use vmui_core::auto_install::{
@@ -114,7 +114,11 @@ struct DetailWidgets {
     screen_host: GtkBox,
     edit_host: GtkBox,
     snap_host: GtkBox,
+    /// Automatic-install status line (only while an install is pending or running).
     notes_box: GtkBox,
+    /// Title-row button whose popover lists the VM's fallback notes.
+    notes_btn: MenuButton,
+    notes_list: GtkBox,
 }
 
 pub fn build_main_window(
@@ -375,9 +379,25 @@ pub fn build_main_window(
     let tab_snap_btn = Button::with_label("Snapshots");
     tab_snap_btn.add_css_class("tab-btn");
 
+    // Fallback notes sit behind one title-row button so they never take height from the screen.
+    let notes_list = GtkBox::new(Orientation::Vertical, 8);
+    notes_list.set_margin_top(10);
+    notes_list.set_margin_bottom(10);
+    notes_list.set_margin_start(12);
+    notes_list.set_margin_end(12);
+    let notes_popover = Popover::new();
+    notes_popover.add_css_class("notes-popover");
+    notes_popover.set_child(Some(&notes_list));
+    let notes_btn = MenuButton::new();
+    notes_btn.add_css_class("notes-btn");
+    notes_btn.set_tooltip_text(Some("Where this VM differs from VKing's defaults, and why"));
+    notes_btn.set_popover(Some(&notes_popover));
+    notes_btn.set_visible(false);
+
     header_row.append(&name_label);
     header_row.append(&pill.container);
     header_row.append(&subtitle_label);
+    header_row.append(&notes_btn);
     header_row.append(&tab_screen_btn);
     header_row.append(&tab_edit_btn);
     header_row.append(&tab_snap_btn);
@@ -484,6 +504,8 @@ pub fn build_main_window(
         edit_host,
         snap_host,
         notes_box,
+        notes_btn,
+        notes_list,
     });
 
     // Optional one-click recovery payload when QEMU fails EGL or ISO permissions on start.
@@ -684,7 +706,7 @@ pub fn build_main_window(
             }
             det.delete_btn.set_sensitive(true);
 
-            // Fallback / Windows 3D notices
+            // Automatic-install status line; fallback notes live in the title-row popover.
             clear_box(&det.notes_box);
             let auto_status = vm.auto_install.as_ref().map(|a| match a.state {
                 AutoInstallState::Pending => {
@@ -698,31 +720,29 @@ pub fn build_main_window(
                      VM shuts down."
                 }
             });
-            if vm.fallback_notes.is_empty() && auto_status.is_none() {
-                det.notes_box.set_visible(false);
-            } else {
-                det.notes_box.set_visible(true);
-                if let Some(text) = auto_status {
-                    let lbl = Label::new(Some(text));
-                    lbl.add_css_class("info-banner");
-                    lbl.set_halign(Align::Fill);
-                    lbl.set_xalign(0.0);
-                    lbl.set_wrap(true);
-                    lbl.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
-                    lbl.set_width_chars(0);
-                    det.notes_box.append(&lbl);
-                }
-                for note in &vm.fallback_notes {
-                    let lbl = Label::new(Some(note));
-                    lbl.add_css_class("warn-banner");
-                    lbl.set_halign(Align::Fill);
-                    lbl.set_xalign(0.0);
-                    lbl.set_wrap(true);
-                    lbl.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
-                    lbl.set_width_chars(0);
-                    det.notes_box.append(&lbl);
-                }
+            det.notes_box.set_visible(auto_status.is_some());
+            if let Some(text) = auto_status {
+                let lbl = Label::new(Some(text));
+                lbl.add_css_class("info-banner");
+                lbl.set_halign(Align::Fill);
+                lbl.set_xalign(0.0);
+                lbl.set_wrap(true);
+                lbl.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
+                lbl.set_width_chars(0);
+                det.notes_box.append(&lbl);
             }
+            clear_box(&det.notes_list);
+            for note in &vm.fallback_notes {
+                let lbl = Label::new(Some(note));
+                lbl.set_xalign(0.0);
+                lbl.set_wrap(true);
+                lbl.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
+                lbl.set_max_width_chars(60);
+                det.notes_list.append(&lbl);
+            }
+            det.notes_btn
+                .set_label(&format!("Notes ({})", vm.fallback_notes.len()));
+            det.notes_btn.set_visible(!vm.fallback_notes.is_empty());
 
             // Screen lifecycle management
             if need_disconnect {
