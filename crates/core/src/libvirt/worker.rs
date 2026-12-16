@@ -3,13 +3,14 @@
 //! All libvirt FFI calls run exclusively on this worker thread — the GTK UI thread
 //! communicates solely over channels and never touches `virt` directly.
 
+use std::collections::HashMap;
 use std::os::fd::{FromRawFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver as StdReceiver, RecvTimeoutError, Sender as StdSender};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use async_channel::{Receiver, Sender};
 use tracing::{debug, warn};
@@ -27,9 +28,9 @@ use crate::libvirt::parse::{
     is_unix_dbus_address, parse_domain_meta, parse_snapshot_xml, xml_escape,
 };
 use crate::libvirt::stats::StatsTracker;
+use crate::libvirt::stats_schedule::{StatsAction, StatsSchedule};
 use crate::model::{GraphicsKind, SnapshotInfo, UsbHostDevice, VmState, VmSummary};
 
-const STATS_INTERVAL: Duration = Duration::from_secs(1);
 /// How long `virDomainSendKey` holds each key down.
 const SEND_KEY_HOLD_MS: u32 = 60;
 /// Chunk size for `virStreamSend` when uploading volume contents.
@@ -434,46 +435,38 @@ fn worker_main(
 
     let _ = init_tx.send(Ok(()));
 
+    // Bulk stats run only while the window is visible and a VM is active.
+    let mut schedule = StatsSchedule::new();
+    let mut stats_tracker = StatsTracker::default();
+
     // Emit initial domain list immediately.
     if let Ok(list) = collect_vm_summaries(&conn) {
+        let any_active = list.iter().any(|vm| vm.state.is_active());
         let _ = event_tx.try_send(BackendEvent::DomainListUpdated(list));
+        schedule.set_any_active(any_active, Instant::now());
     }
 
-    let mut stats_visible = false;
-    let mut stats_tracker = StatsTracker::default();
-    let mut next_stats_at = Instant::now() + STATS_INTERVAL;
-
     'worker: loop {
-        let cmd = if stats_visible {
-            let wait = next_stats_at.saturating_duration_since(Instant::now());
-            match cmd_rx.recv_timeout(wait) {
+        let cmd = match schedule.wait(Instant::now()) {
+            Some(wait) => match cmd_rx.recv_timeout(wait) {
                 Ok(cmd) => Some(cmd),
                 Err(RecvTimeoutError::Timeout) => None,
                 Err(RecvTimeoutError::Disconnected) => break,
-            }
-        } else {
-            // Window hidden: block completely until a command or lifecycle event arrives (~0% CPU).
-            match cmd_rx.recv() {
+            },
+            // Window hidden or no VM active: block until a command or lifecycle event (~0% CPU).
+            None => match cmd_rx.recv() {
                 Ok(cmd) => Some(cmd),
                 Err(_) => break,
-            }
+            },
         };
 
         if let Some(cmd) = cmd {
             match cmd {
                 WorkerCmd::Shutdown => break,
                 WorkerCmd::SetStatsVisible(visible) => {
-                    if stats_visible != visible {
-                        debug!("libvirt bulk stats visible={visible}");
-                        stats_visible = visible;
-                        if visible {
-                            // Sample right away when returning to view, then every 1s.
-                            if let Ok(stats) = stats_tracker.sample_all(&conn) {
-                                let _ = event_tx.try_send(BackendEvent::StatsUpdated(stats));
-                            }
-                            next_stats_at = Instant::now() + STATS_INTERVAL;
-                        }
-                    }
+                    debug!("libvirt bulk stats visible={visible}");
+                    let action = schedule.set_visible(visible, Instant::now());
+                    apply_stats_action(action, &conn, &mut stats_tracker, &event_tx);
                 }
                 WorkerCmd::LifecycleSignal(_ev) => {
                     // Coalesce any burst of lifecycle signals already queued. `Shutdown` must
@@ -489,7 +482,10 @@ fn worker_main(
                     }
                     match collect_vm_summaries(&conn) {
                         Ok(list) => {
+                            let any_active = list.iter().any(|vm| vm.state.is_active());
                             let _ = event_tx.try_send(BackendEvent::DomainListUpdated(list));
+                            let action = schedule.set_any_active(any_active, Instant::now());
+                            apply_stats_action(action, &conn, &mut stats_tracker, &event_tx);
                         }
                         Err(e) => {
                             let _ = event_tx.try_send(BackendEvent::BackendError(e.to_string()));
@@ -500,22 +496,43 @@ fn worker_main(
             }
         }
 
-        if stats_visible && Instant::now() >= next_stats_at {
-            match stats_tracker.sample_all(&conn) {
-                Ok(stats) => {
-                    let _ = event_tx.try_send(BackendEvent::StatsUpdated(stats));
-                }
-                Err(err) => {
-                    warn!("bulk stats error: {err}");
-                }
-            }
-            next_stats_at = Instant::now() + STATS_INTERVAL;
+        if schedule.take_due(Instant::now()) {
+            send_stats_sample(&conn, &mut stats_tracker, &event_tx);
         }
     }
 
     // `_subscription` drops before `conn` so `virConnectDomainEventDeregisterAny` runs cleanly.
     drop(_subscription);
     drop(conn);
+}
+
+fn send_stats_sample(
+    conn: &Connect,
+    stats_tracker: &mut StatsTracker,
+    event_tx: &Sender<BackendEvent>,
+) {
+    match stats_tracker.sample_all(conn) {
+        Ok(stats) => {
+            let _ = event_tx.try_send(BackendEvent::StatsUpdated(stats));
+        }
+        Err(err) => warn!("bulk stats error: {err}"),
+    }
+}
+
+fn apply_stats_action(
+    action: StatsAction,
+    conn: &Connect,
+    stats_tracker: &mut StatsTracker,
+    event_tx: &Sender<BackendEvent>,
+) {
+    match action {
+        StatsAction::Nothing => {}
+        StatsAction::SampleNow => send_stats_sample(conn, stats_tracker, event_tx),
+        StatsAction::Clear => {
+            *stats_tracker = StatsTracker::default();
+            let _ = event_tx.try_send(BackendEvent::StatsUpdated(HashMap::new()));
+        }
+    }
 }
 
 fn handle_command(conn: &Connect, cmd: WorkerCmd, event_tx: &Sender<BackendEvent>) {

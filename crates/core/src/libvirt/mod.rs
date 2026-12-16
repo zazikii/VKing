@@ -1,6 +1,7 @@
 pub mod events;
 pub mod parse;
 pub mod stats;
+mod stats_schedule;
 pub mod worker;
 
 pub use worker::{ALLOWED_LOCAL_URIS, LibvirtBackend, validate_local_uri};
