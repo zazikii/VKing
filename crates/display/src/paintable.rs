@@ -226,7 +226,42 @@ struct DmabufState {
     needs_rebuild: bool,
 }
 
-struct ShmState {
+/// A frame texture that is rebuilt at most once per draw, and only after new damage: several
+/// guest updates between two frames cost one full-frame copy instead of one each.
+pub(crate) struct LazyFrame<T> {
+    value: Option<T>,
+    dirty: bool,
+}
+
+impl<T> LazyFrame<T> {
+    /// A frame that is already built and clean.
+    pub(crate) fn ready(value: T) -> Self {
+        Self {
+            value: Some(value),
+            dirty: false,
+        }
+    }
+
+    pub(crate) fn mark_dirty(&mut self) {
+        self.dirty = true;
+    }
+
+    /// The current frame, rebuilt first when dirty. A failed build is logged once and keeps the
+    /// previous frame until the next update marks it dirty again.
+    pub(crate) fn current(&mut self, build: impl FnOnce() -> Result<T, String>) -> Option<&T> {
+        if self.dirty {
+            self.dirty = false;
+            match build() {
+                Ok(value) => self.value = Some(value),
+                Err(reason) => warn!("{reason}"),
+            }
+        }
+        self.value.as_ref()
+    }
+}
+
+/// Where an SHM scanout's pixels live; read when the frame is drawn.
+struct ShmSource {
     file: File,
     offset: u32,
     byte_len: usize,
@@ -234,16 +269,61 @@ struct ShmState {
     height: u32,
     stride: u32,
     format: gdk::MemoryFormat,
-    texture: Option<gdk::Texture>,
 }
 
-struct CopyState {
+struct ShmState {
+    source: ShmSource,
+    texture: LazyFrame<gdk::Texture>,
+}
+
+/// The client-side framebuffer of a copy (VNC) scanout; damage is written into `pixels`.
+struct CopyFrame {
     width: u32,
     height: u32,
     stride: u32,
     format: gdk::MemoryFormat,
     pixels: Vec<u8>,
-    texture: Option<gdk::Texture>,
+}
+
+struct CopyState {
+    frame: CopyFrame,
+    texture: LazyFrame<gdk::Texture>,
+}
+
+fn build_shm_texture(src: &ShmSource) -> Result<gdk::Texture, String> {
+    validate_frame(src.width, src.height, src.stride, 4, src.byte_len)
+        .map_err(|reason| format!("ignoring SHM update with invalid frame geometry: {reason}"))?;
+    let buf = read_shm_frame(&src.file, src.offset, src.byte_len)
+        .map_err(|reason| format!("ignoring SHM update after read error: {reason}"))?;
+    let bytes = glib::Bytes::from_owned(buf);
+    Ok(gdk::MemoryTexture::new(
+        src.width as i32,
+        src.height as i32,
+        src.format,
+        &bytes,
+        src.stride as usize,
+    )
+    .upcast::<gdk::Texture>())
+}
+
+fn build_copy_texture(frame: &CopyFrame) -> Result<gdk::Texture, String> {
+    validate_frame(
+        frame.width,
+        frame.height,
+        frame.stride,
+        4,
+        frame.pixels.len(),
+    )
+    .map_err(|reason| format!("ignoring copy update with invalid frame geometry: {reason}"))?;
+    let bytes = glib::Bytes::from(&frame.pixels);
+    Ok(gdk::MemoryTexture::new(
+        frame.width as i32,
+        frame.height as i32,
+        frame.format,
+        &bytes,
+        frame.stride as usize,
+    )
+    .upcast::<gdk::Texture>())
 }
 
 enum FrameBackend {
@@ -386,13 +466,13 @@ mod imp {
                     }
                 }
                 FrameBackend::Shm(shm) => {
-                    if let Some(tex) = &shm.texture {
+                    if let Some(tex) = shm.texture.current(|| build_shm_texture(&shm.source)) {
                         let bounds = graphene::Rect::new(0.0, 0.0, width as f32, height as f32);
                         gtk_snap.append_texture(tex, &bounds);
                     }
                 }
                 FrameBackend::Copy(copy) => {
-                    if let Some(tex) = &copy.texture {
+                    if let Some(tex) = copy.texture.current(|| build_copy_texture(&copy.frame)) {
                         let bounds = graphene::Rect::new(0.0, 0.0, width as f32, height as f32);
                         gtk_snap.append_texture(tex, &bounds);
                     }
@@ -562,14 +642,16 @@ impl VmPaintable {
             st.height = scanout.height;
             st.frames_in_window += 1;
             st.backend = FrameBackend::Shm(ShmState {
-                file,
-                offset: scanout.offset,
-                byte_len,
-                width: scanout.width,
-                height: scanout.height,
-                stride: scanout.stride,
-                format,
-                texture: Some(tex),
+                source: ShmSource {
+                    file,
+                    offset: scanout.offset,
+                    byte_len,
+                    width: scanout.width,
+                    height: scanout.height,
+                    stride: scanout.stride,
+                    format,
+                },
+                texture: LazyFrame::ready(tex),
             });
             changed
         };
@@ -584,30 +666,8 @@ impl VmPaintable {
             let mut st = self.imp().state.borrow_mut();
             st.frames_in_window += 1;
             if let FrameBackend::Shm(shm) = &mut st.backend {
-                if let Err(reason) =
-                    validate_frame(shm.width, shm.height, shm.stride, 4, shm.byte_len)
-                {
-                    warn!("ignoring SHM update with invalid frame geometry: {reason}");
-                    return;
-                }
-                let buf = match read_shm_frame(&shm.file, shm.offset, shm.byte_len) {
-                    Ok(b) => b,
-                    Err(reason) => {
-                        warn!("ignoring SHM update after read error: {reason}");
-                        return;
-                    }
-                };
-                let bytes = glib::Bytes::from_owned(buf);
-                shm.texture = Some(
-                    gdk::MemoryTexture::new(
-                        shm.width as i32,
-                        shm.height as i32,
-                        shm.format,
-                        &bytes,
-                        shm.stride as usize,
-                    )
-                    .upcast::<gdk::Texture>(),
-                );
+                // Read once when the frame is drawn, not once per update.
+                shm.texture.mark_dirty();
             }
         }
         self.invalidate_contents();
@@ -649,12 +709,14 @@ impl VmPaintable {
             st.height = scanout.height;
             st.frames_in_window += 1;
             st.backend = FrameBackend::Copy(CopyState {
-                width: scanout.width,
-                height: scanout.height,
-                stride: scanout.stride,
-                format,
-                pixels: scanout.data,
-                texture: Some(tex),
+                frame: CopyFrame {
+                    width: scanout.width,
+                    height: scanout.height,
+                    stride: scanout.stride,
+                    format,
+                    pixels: scanout.data,
+                },
+                texture: LazyFrame::ready(tex),
             });
             changed
         };
@@ -668,7 +730,10 @@ impl VmPaintable {
         {
             let mut st = self.imp().state.borrow_mut();
             st.frames_in_window += 1;
-            if let FrameBackend::Copy(copy) = &mut st.backend
+            if let FrameBackend::Copy(CopyState {
+                frame: copy,
+                texture,
+            }) = &mut st.backend
                 && update.x >= 0
                 && update.y >= 0
                 && update.w > 0
@@ -720,23 +785,8 @@ impl VmPaintable {
                     }
                 }
 
-                if let Err(reason) =
-                    validate_frame(copy.width, copy.height, copy.stride, bpp, copy.pixels.len())
-                {
-                    warn!("ignoring copy update with invalid frame geometry: {reason}");
-                    return;
-                }
-                let bytes = glib::Bytes::from(&copy.pixels);
-                copy.texture = Some(
-                    gdk::MemoryTexture::new(
-                        copy.width as i32,
-                        copy.height as i32,
-                        copy.format,
-                        &bytes,
-                        copy.stride as usize,
-                    )
-                    .upcast::<gdk::Texture>(),
-                );
+                // Upload once when the frame is drawn, not once per update.
+                texture.mark_dirty();
             }
         }
         self.invalidate_contents();
@@ -817,9 +867,49 @@ fn build_dmabuf_texture(
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
     use std::io::Write;
 
     use super::*;
+
+    #[test]
+    fn several_updates_build_once() {
+        let builds = Cell::new(0);
+        let mut f = LazyFrame::ready(0);
+        f.mark_dirty();
+        f.mark_dirty();
+        f.mark_dirty();
+        let build = || {
+            builds.set(builds.get() + 1);
+            Ok(7)
+        };
+        assert_eq!(f.current(build), Some(&7));
+        assert_eq!(
+            f.current(|| -> Result<i32, String> { panic!("rebuilt a clean frame") }),
+            Some(&7)
+        );
+        assert_eq!(builds.get(), 1);
+    }
+
+    #[test]
+    fn ready_frame_is_not_rebuilt_until_marked_dirty() {
+        let mut f = LazyFrame::ready(1);
+        assert_eq!(
+            f.current(|| -> Result<i32, String> { panic!("rebuilt a clean frame") }),
+            Some(&1)
+        );
+    }
+
+    #[test]
+    fn failed_build_keeps_previous_frame_until_next_update() {
+        let mut f = LazyFrame::ready(1);
+        f.mark_dirty();
+        assert_eq!(f.current(|| Err("shm read failed".to_string())), Some(&1));
+        assert_eq!(
+            f.current(|| -> Result<i32, String> { panic!("retried without an update") }),
+            Some(&1)
+        );
+    }
 
     #[test]
     fn validate_frame_rejects_zero_oversized_short_stride_and_short_buffer() {
