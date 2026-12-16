@@ -6,6 +6,7 @@
 
 use std::path::Path;
 
+use crate::auto_install::{AutoInstallInfo, AutoInstallState, auto_install_element_xml};
 use crate::libvirt::parse::xml_escape;
 use crate::model::{CreateVmSpec, GuestOs, HostCapabilities};
 
@@ -247,9 +248,56 @@ pub fn build_new_vm_xml(
         )
     };
 
+    // Automatic Windows install: boot the (empty) disk first so the installer ISO only boots
+    // once, and fall back to SATA + e1000e when Windows Setup has no VirtIO drivers.
+    let auto_edition = if spec.os == GuestOs::Windows11 {
+        spec.auto_install
+    } else {
+        None
+    };
+    let sata_fallback = auto_edition.is_some() && spec.virtio_win_iso.is_none();
+    if sata_fallback {
+        notes.push(
+            "No virtio-win ISO for automatic install: disk uses SATA and network uses Intel \
+             e1000e (slower than VirtIO)."
+                .into(),
+        );
+    }
+    let (disk_boot, iso_boot) = if auto_edition.is_some() {
+        (1, 2)
+    } else {
+        (2, 1)
+    };
+    let (disk_driver_extra, disk_target) = if sata_fallback {
+        ("", "<target dev='sdc' bus='sata'/>")
+    } else {
+        (" iothread='1'", "<target dev='vda' bus='virtio'/>")
+    };
+    let interface_model_xml = if sata_fallback {
+        "      <model type='e1000e'/>\n".to_string()
+    } else {
+        format!(
+            "      <model type='virtio'/>\n      <driver name='vhost' queues='{net_queues}'/>\n"
+        )
+    };
+    let auto_install_xml = auto_edition
+        .map(|edition| {
+            format!(
+                "    {}\n",
+                auto_install_element_xml(&AutoInstallInfo {
+                    state: AutoInstallState::Pending,
+                    edition,
+                    media: None,
+                })
+            )
+        })
+        .unwrap_or_default();
+
     // Embed fallback notes inside <metadata> so the VM details panel displays them cleanly.
-    let metadata_xml = if notes.is_empty() {
+    let metadata_xml = if notes.is_empty() && auto_install_xml.is_empty() {
         String::new()
+    } else if notes.is_empty() {
+        format!("  <metadata>\n{auto_install_xml}  </metadata>\n")
     } else {
         let mut items = String::new();
         for note in &notes {
@@ -263,6 +311,7 @@ pub fn build_new_vm_xml(
                <vmui:meta xmlns:vmui='https://zaziki.dev/xmlns/vmui/1'>\n\
              {items}\
                </vmui:meta>\n\
+             {auto_install_xml}\
              </metadata>\n"
         )
     };
@@ -289,23 +338,22 @@ pub fn build_new_vm_xml(
          {clock_xml}\
            <devices>\n\
              <disk type='file' device='disk'>\n\
-               <driver name='qemu' type='qcow2' cache='none' io='{io_mode}' discard='unmap' iothread='1'/>\n\
+               <driver name='qemu' type='qcow2' cache='none' io='{io_mode}' discard='unmap'{disk_driver_extra}/>\n\
                <source file='{disk_escaped}'/>\n\
-               <target dev='vda' bus='virtio'/>\n\
-               <boot order='2'/>\n\
+               {disk_target}\n\
+               <boot order='{disk_boot}'/>\n\
              </disk>\n\
              <disk type='file' device='cdrom'>\n\
                <driver name='qemu' type='raw'/>\n\
                <source file='{iso_escaped}'/>\n\
                <target dev='sda' bus='sata'/>\n\
                <readonly/>\n\
-               <boot order='1'/>\n\
+               <boot order='{iso_boot}'/>\n\
              </disk>\n\
          {virtio_win_xml}\
              <interface type='network'>\n\
                <source network='default'/>\n\
-               <model type='virtio'/>\n\
-               <driver name='vhost' queues='{net_queues}'/>\n\
+         {interface_model_xml}\
              </interface>\n\
              <input type='tablet' bus='virtio'/>\n\
              <input type='keyboard' bus='virtio'/>\n\
@@ -436,6 +484,116 @@ mod tests {
                 .iter()
                 .any(|n| n.contains("3D acceleration is disabled"))
         );
+    }
+
+    fn win_spec(virtio_win: bool) -> CreateVmSpec {
+        CreateVmSpec {
+            name: "vking-test-auto".into(),
+            os: GuestOs::Windows11,
+            iso_path: PathBuf::from("/isos/Win11.iso"),
+            virtio_win_iso: virtio_win.then(|| PathBuf::from("/isos/virtio-win.iso")),
+            vcpus: 4,
+            memory_mib: 8192,
+            disk_size_gib: 64,
+            storage_dir: PathBuf::from("/var/lib/libvirt/images"),
+            enable_3d_accel: false,
+            enable_venus_experimental: false,
+            rendernode: None,
+            start_immediately: true,
+            auto_install: Some(crate::win_unattend::WindowsEdition::Pro),
+        }
+    }
+
+    /// `(target dev, bus, boot order)` of every `<disk>` in document order.
+    fn disk_layout(xml: &str) -> Vec<(String, String, Option<String>)> {
+        let doc = roxmltree::Document::parse(xml).unwrap();
+        doc.descendants()
+            .filter(|n| n.has_tag_name("disk"))
+            .map(|d| {
+                let target = d.children().find(|c| c.has_tag_name("target")).unwrap();
+                (
+                    target.attribute("dev").unwrap().to_string(),
+                    target.attribute("bus").unwrap().to_string(),
+                    d.children()
+                        .find(|c| c.has_tag_name("boot"))
+                        .and_then(|b| b.attribute("order"))
+                        .map(str::to_string),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn windows_auto_install_with_virtio_win() {
+        let out = build_new_vm_xml(
+            &win_spec(true),
+            Path::new("/var/lib/libvirt/images/vking-test-auto.qcow2"),
+            &full_caps(),
+        );
+        validate_xml_syntax(&out.xml).expect("valid XML");
+        assert!(out.xml.contains("state='pending'"));
+        assert!(out.xml.contains("edition='pro'"));
+        assert!(out.xml.contains("iothread='1'"));
+        assert_eq!(
+            disk_layout(&out.xml),
+            [
+                ("vda".into(), "virtio".into(), Some("1".into())),
+                ("sda".into(), "sata".into(), Some("2".into())),
+                ("sdb".into(), "sata".into(), None),
+            ]
+        );
+        let info = crate::auto_install::parse_auto_install(&out.xml).expect("metadata");
+        assert_eq!(info.state, crate::auto_install::AutoInstallState::Pending);
+        assert_eq!(info.edition, crate::win_unattend::WindowsEdition::Pro);
+        assert!(info.media.is_none());
+        // vmui fallback notes still parse next to the auto-install element.
+        assert!(
+            crate::libvirt::parse::parse_domain_meta(&out.xml)
+                .fallback_notes
+                .iter()
+                .any(|n| n.contains("3D acceleration is disabled"))
+        );
+    }
+
+    #[test]
+    fn windows_auto_install_without_virtio_win_falls_back_to_sata() {
+        let out = build_new_vm_xml(
+            &win_spec(false),
+            Path::new("/var/lib/libvirt/images/vking-test-auto.qcow2"),
+            &full_caps(),
+        );
+        validate_xml_syntax(&out.xml).expect("valid XML");
+        assert_eq!(
+            disk_layout(&out.xml),
+            [
+                ("sdc".into(), "sata".into(), Some("1".into())),
+                ("sda".into(), "sata".into(), Some("2".into())),
+            ]
+        );
+        assert!(!out.xml.contains("iothread="));
+        assert!(out.xml.contains("<model type='e1000e'/>"));
+        assert!(!out.xml.contains("queues="));
+        assert!(out.fallback_notes.iter().any(|n| n
+            == "No virtio-win ISO for automatic install: disk uses SATA and network uses Intel e1000e (slower than VirtIO)."));
+    }
+
+    #[test]
+    fn manual_windows_keeps_installer_first_and_no_metadata() {
+        let mut spec = win_spec(false);
+        spec.auto_install = None;
+        let out = build_new_vm_xml(
+            &spec,
+            Path::new("/var/lib/libvirt/images/vking-test-auto.qcow2"),
+            &full_caps(),
+        );
+        assert_eq!(
+            disk_layout(&out.xml),
+            [
+                ("vda".into(), "virtio".into(), Some("2".into())),
+                ("sda".into(), "sata".into(), Some("1".into())),
+            ]
+        );
+        assert!(crate::auto_install::parse_auto_install(&out.xml).is_none());
     }
 
     #[test]
