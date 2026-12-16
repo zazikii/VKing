@@ -99,7 +99,26 @@ impl VmRowWidgets {
     pub fn update(&self, vm: &VmSummary, stats: Option<&VmStats>) {
         self.name_label.set_text(&vm.name);
         self.pill.update(vm.state);
+        self.update_metrics(vm, stats);
+    }
+
+    /// Refresh only the metrics line (stats ticks); `set_text` is a no-op when unchanged.
+    pub fn update_metrics(&self, vm: &VmSummary, stats: Option<&VmStats>) {
         self.metrics_label.set_text(&format_row_metrics(vm, stats));
+    }
+}
+
+/// Update the metrics line of every VM that has a row (rows hold only the filtered, visible VMs)
+/// without touching the list structure, names or status pills.
+pub fn sync_row_metrics(
+    rows: &HashMap<String, VmRowWidgets>,
+    vms: &[VmSummary],
+    stats: &HashMap<String, VmStats>,
+) {
+    for vm in vms {
+        if let Some(row) = rows.get(&vm.uuid) {
+            row.update_metrics(vm, stats.get(&vm.uuid));
+        }
     }
 }
 

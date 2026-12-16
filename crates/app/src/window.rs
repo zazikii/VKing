@@ -37,7 +37,7 @@ use vmui_core::{
 
 use crate::dialogs::{confirm_action, confirm_delete_vm, show_shortcuts_dialog};
 use crate::theme::bind_reduced_motion;
-use crate::vm_list::{StatusPill, VmRowWidgets, sync_vm_list};
+use crate::vm_list::{StatusPill, VmRowWidgets, sync_row_metrics, sync_vm_list};
 
 #[derive(Clone)]
 enum PendingBannerFix {
@@ -574,15 +574,14 @@ pub fn build_main_window(
 
                 match &vm_opt {
                     Some(vm) if vm.state.is_running() && !bench_any => {
-                        let already = active_uuid == Some(vm.uuid.as_str())
-                            || connecting_uuid == Some(vm.uuid.as_str());
                         let disconnect =
                             active_uuid.is_some() && active_uuid != Some(vm.uuid.as_str());
-                        let connect = if !already {
-                            Some(vm.uuid.clone())
-                        } else {
-                            None
-                        };
+                        let connect =
+                            if display_connect_pending(Some(vm), active_uuid, connecting_uuid) {
+                                Some(vm.uuid.clone())
+                            } else {
+                                None
+                            };
                         (vm_opt, backend_opt, stats_snap, connect, disconnect)
                     }
                     _ => {
@@ -635,31 +634,7 @@ pub fn build_main_window(
                 gfx_desc
             ));
 
-            let s = stats_snap.unwrap_or_default();
-            if vm.state.is_running() {
-                det.cpu_val.set_text(&format!("{:.1}%", s.cpu_percent));
-                det.ram_val.set_text(&format!(
-                    "{} / {}",
-                    format_mib(s.ram_used_mib),
-                    format_mib(vm.memory_mib)
-                ));
-                det.disk_val.set_text(&format!(
-                    "R {} · W {}",
-                    format_rate(s.disk_read_bps),
-                    format_rate(s.disk_write_bps)
-                ));
-                det.net_val.set_text(&format!(
-                    "↓ {} · ↑ {}",
-                    format_rate(s.net_rx_bps),
-                    format_rate(s.net_tx_bps)
-                ));
-            } else {
-                det.cpu_val.set_text("—");
-                det.ram_val
-                    .set_text(&format!("0 / {}", format_mib(vm.memory_mib)));
-                det.disk_val.set_text("—");
-                det.net_val.set_text("—");
-            }
+            apply_detail_stats(&det, &vm, stats_snap);
 
             // Button sensitivity & labels
             match vm.state {
@@ -951,6 +926,34 @@ pub fn build_main_window(
                 lb.select_row(Some(&row));
             }
             ref_det();
+        })
+    };
+
+    // Stats ticks (1 Hz while visible and a VM is active) update only the numbers. The one
+    // exception is a running, selected VM whose screen is not open yet (a failed open leaves it
+    // that way): the full details refresh retries the connect, as it did on every tick before.
+    let refresh_stats: Rc<dyn Fn()> = {
+        let st = Rc::clone(&state);
+        let det = Rc::clone(&details);
+        let ref_det = Rc::clone(&refresh_detail);
+        Rc::new(move || {
+            let retry_display = {
+                let st_ref = st.borrow();
+                sync_row_metrics(&st_ref.rows, &st_ref.vms, &st_ref.stats);
+                let selected = st_ref.selected_vm();
+                if let Some(vm) = selected {
+                    apply_detail_stats(&det, vm, st_ref.stats.get(&vm.uuid).copied());
+                }
+                !bench_any
+                    && display_connect_pending(
+                        selected,
+                        st_ref.active_display.as_ref().map(|(u, _)| u.as_str()),
+                        st_ref.connecting_display_uuid.as_deref(),
+                    )
+            };
+            if retry_display {
+                ref_det();
+            }
         })
     };
 
@@ -1682,6 +1685,7 @@ pub fn build_main_window(
     let win_weak = window.downgrade();
     let st_async = Rc::clone(&state);
     let ref_sb = Rc::clone(&refresh_sidebar);
+    let ref_stats = Rc::clone(&refresh_stats);
     let err_async = Rc::clone(&show_error);
     let uri_label = uri;
 
@@ -1753,6 +1757,7 @@ pub fn build_main_window(
         let events = backend.events();
         while let Ok(ev) = events.recv().await {
             let ui_start = Instant::now();
+            let scope = refresh_scope(&ev);
             match ev {
                 BackendEvent::DomainListUpdated(vms) => {
                     let count = vms.len();
@@ -1791,10 +1796,12 @@ pub fn build_main_window(
                 }
                 BackendEvent::StatsUpdated(map) => {
                     st_async.borrow_mut().stats = map;
-                    ref_sb();
                 }
                 BackendEvent::DomainLifecycle { .. } => {}
                 BackendEvent::BackendError(msg) => err_async(msg),
+            }
+            if scope == RefreshScope::StatsOnly {
+                ref_stats();
             }
             let ui_ms = ui_start.elapsed().as_secs_f64() * 1000.0;
             if ui_ms > 8.0 {
@@ -1849,6 +1856,68 @@ fn classify_permission_denied_recovery(
             );
             (banner, None)
         }
+    }
+}
+
+/// How much of the window a backend event refreshes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RefreshScope {
+    /// Rebuild list structure, pills, buttons, notes and the details panel.
+    Full,
+    /// Update only the metric numbers in the list rows and the details panel.
+    StatsOnly,
+    Nothing,
+}
+
+fn refresh_scope(ev: &BackendEvent) -> RefreshScope {
+    match ev {
+        BackendEvent::DomainListUpdated(_) => RefreshScope::Full,
+        BackendEvent::StatsUpdated(_) => RefreshScope::StatsOnly,
+        BackendEvent::DomainLifecycle { .. } | BackendEvent::BackendError(_) => {
+            RefreshScope::Nothing
+        }
+    }
+}
+
+/// True when `vm` is running but its screen is neither shown nor being opened.
+fn display_connect_pending(
+    vm: Option<&VmSummary>,
+    active_uuid: Option<&str>,
+    connecting_uuid: Option<&str>,
+) -> bool {
+    vm.is_some_and(|vm| {
+        vm.state.is_running()
+            && active_uuid != Some(vm.uuid.as_str())
+            && connecting_uuid != Some(vm.uuid.as_str())
+    })
+}
+
+/// Write one VM's CPU, RAM, disk and network numbers into the details panel.
+fn apply_detail_stats(det: &DetailWidgets, vm: &VmSummary, stats: Option<VmStats>) {
+    let s = stats.unwrap_or_default();
+    if vm.state.is_running() {
+        det.cpu_val.set_text(&format!("{:.1}%", s.cpu_percent));
+        det.ram_val.set_text(&format!(
+            "{} / {}",
+            format_mib(s.ram_used_mib),
+            format_mib(vm.memory_mib)
+        ));
+        det.disk_val.set_text(&format!(
+            "R {} · W {}",
+            format_rate(s.disk_read_bps),
+            format_rate(s.disk_write_bps)
+        ));
+        det.net_val.set_text(&format!(
+            "↓ {} · ↑ {}",
+            format_rate(s.net_rx_bps),
+            format_rate(s.net_tx_bps)
+        ));
+    } else {
+        det.cpu_val.set_text("—");
+        det.ram_val
+            .set_text(&format!("0 / {}", format_mib(vm.memory_mib)));
+        det.disk_val.set_text("—");
+        det.net_val.set_text("—");
     }
 }
 
@@ -1979,4 +2048,83 @@ fn metric_chip(title: &str) -> (GtkBox, Label) {
     chip.append(&k);
     chip.append(&v);
     (chip, v)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stats_ticks_refresh_only_the_numbers() {
+        assert_eq!(
+            refresh_scope(&BackendEvent::StatsUpdated(HashMap::new())),
+            RefreshScope::StatsOnly
+        );
+    }
+
+    #[test]
+    fn domain_list_changes_refresh_everything() {
+        assert_eq!(
+            refresh_scope(&BackendEvent::DomainListUpdated(Vec::new())),
+            RefreshScope::Full
+        );
+    }
+
+    fn vm(state: VmState) -> VmSummary {
+        VmSummary {
+            uuid: "u1".into(),
+            name: "vm".into(),
+            state,
+            vcpus: 2,
+            memory_mib: 2048,
+            persistent: true,
+            has_managed_save: false,
+            is_windows_hint: false,
+            has_3d_accel: false,
+            graphics: Vec::new(),
+            disk_paths: Vec::new(),
+            fallback_notes: Vec::new(),
+            auto_install: None,
+        }
+    }
+
+    #[test]
+    fn running_vm_without_a_screen_still_needs_a_display_connect() {
+        // A failed display open leaves neither an active nor a connecting display; stats ticks
+        // must keep retrying it as the full per-second refresh used to.
+        assert!(display_connect_pending(
+            Some(&vm(VmState::Running)),
+            None,
+            None
+        ));
+    }
+
+    #[test]
+    fn shown_or_connecting_or_stopped_vm_needs_no_display_connect() {
+        let running = vm(VmState::Running);
+        assert!(!display_connect_pending(Some(&running), Some("u1"), None));
+        assert!(!display_connect_pending(Some(&running), None, Some("u1")));
+        assert!(!display_connect_pending(
+            Some(&vm(VmState::ShutOff)),
+            None,
+            None
+        ));
+        assert!(!display_connect_pending(None, None, None));
+    }
+
+    #[test]
+    fn lifecycle_and_errors_do_not_refresh() {
+        assert_eq!(
+            refresh_scope(&BackendEvent::BackendError("x".into())),
+            RefreshScope::Nothing
+        );
+        assert_eq!(
+            refresh_scope(&BackendEvent::DomainLifecycle {
+                uuid: "u".into(),
+                name: "n".into(),
+                state: None,
+            }),
+            RefreshScope::Nothing
+        );
+    }
 }
